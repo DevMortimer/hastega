@@ -1,0 +1,134 @@
+import json
+import subprocess
+import sys
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from tokenizers import Regex, Tokenizer as HFTokenizer, decoders, models, normalizers, pre_tokenizers, trainers
+
+import hastega
+from hastega.cli import main
+
+QWEN_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+EOS = "<|endoftext|>"
+TEXTS = [
+    "You can just do things.",
+    "def add(a, b):\n    return a + b\n\n\nprint(add(1, 2))",
+    "Café crème, naïve façade, über 12345 and 6789.",
+    "emoji \U0001f600 \U0001f680 and CJK 日本語のテキスト",
+    "   leading spaces,   multiple   gaps\t\ttabs\r\nwindows newline",
+    "It's the dog's bone; we're sure they'll say you've won.",
+    "x",
+    "word " * 300,
+]
+
+
+@pytest.fixture(scope="session")
+def tokenizer_path(tmp_path_factory):
+    tok = HFTokenizer(models.BPE())
+    tok.normalizer = normalizers.NFC()
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(QWEN_REGEX), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    tok.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=600, special_tokens=[EOS], initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), show_progress=False
+    )
+    tok.train_from_iterator(TEXTS * 20, trainer)
+    path = tmp_path_factory.mktemp("tok") / "tokenizer.json"
+    tok.save(str(path))
+    return path
+
+
+def test_encode_matches_huggingface_tokenizers(tokenizer_path):
+    ours = hastega.Tokenizer.from_file(tokenizer_path)
+    ref = HFTokenizer.from_file(str(tokenizer_path))
+    eos_id = ours.token_to_id(EOS)
+    got = hastega.encode(pa.array(TEXTS), ours, eos_id=eos_id).combine_chunks().to_pylist()
+    want = [e.ids + [eos_id] for e in ref.encode_batch(TEXTS, add_special_tokens=False)]
+    assert got == want
+    assert ours.vocab_size == ref.get_vocab_size()
+
+
+def test_max_length_cuts_each_row(tokenizer_path):
+    ours = hastega.Tokenizer.from_file(tokenizer_path)
+    rows = hastega.encode(pa.array(TEXTS), ours, max_length=4).combine_chunks().to_pylist()
+    assert max(len(r) for r in rows) == 4
+
+
+def test_encode_drops_null_and_empty_rows(tokenizer_path):
+    ours = hastega.Tokenizer.from_file(tokenizer_path)
+    assert hastega.encode(pa.array([], pa.string()), ours).num_chunks == 0
+    rows = hastega.encode(pa.array(["a b", None, "", "c"]), ours).combine_chunks().to_pylist()
+    assert len(rows) == 2
+
+
+def test_pack_is_best_fit_decreasing():
+    docs = pa.chunked_array([pa.array([[1] * 5, [2] * 3, [3] * 2, [4] * 4], pa.list_(pa.int32()))])
+    packed = hastega.pack(docs, 8)
+    assert sorted(map(sorted, packed.column("seq_lengths").to_pylist())) == [[2, 4], [3, 5]]
+    assert sorted(len(r) for r in packed.column("input_ids").to_pylist()) == [6, 8]
+
+
+def test_pack_keeps_every_token_and_respects_the_limit(tokenizer_path):
+    ours = hastega.Tokenizer.from_file(tokenizer_path)
+    ids = hastega.encode(pa.array(TEXTS * 40), ours, eos_id=ours.token_to_id(EOS))
+    packed = hastega.pack(ids, 64, split_overflow=True)
+    rows = packed.column("input_ids").to_pylist()
+    assert all(len(r) <= 64 for r in rows)
+    assert sum(map(len, rows)) == sum(len(c.values) for c in ids.chunks)
+    assert all(sum(s) == len(r) for r, s in zip(rows, packed.column("seq_lengths").to_pylist(), strict=True))
+
+
+def test_native_parquet_read_matches_pyarrow(tmp_path, monkeypatch):
+    path = tmp_path / "t.parquet"
+    rows = TEXTS + [None] * 3
+    table = pa.table({"text": rows, "other": [("é", "b")[i % 2] for i in range(len(rows))]})
+    monkeypatch.setattr(hastega.pq, "read_table", lambda *a, **k: pytest.fail("native decoder was not used"))
+    pq.write_table(table, path, compression="snappy", row_group_size=len(table))
+    assert hastega.read_parquet(path).equals(table)
+    assert hastega.read_parquet(path, columns=["text"]).equals(table.select(["text"]))
+
+
+def test_read_parquet_falls_back_for_other_shapes(tmp_path):
+    path = tmp_path / "gzip.parquet"
+    table = pa.table({"text": ["a", "b"], "n": [1, 2]})
+    pq.write_table(table, path, compression="gzip")
+    assert hastega.read_parquet(path).equals(table)
+
+
+def test_unsupported_tokenizer_is_refused(tmp_path):
+    tok = HFTokenizer(models.BPE())
+    tok.normalizer = normalizers.Replace(" ", "▁")
+    tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous")
+    tok.train_from_iterator(TEXTS, trainers.BpeTrainer(vocab_size=300, show_progress=False))
+    path = tmp_path / "tokenizer.json"
+    tok.save(str(path))
+    with pytest.raises(hastega.UnsupportedError):
+        hastega.Tokenizer.from_file(path)
+
+
+def test_text_that_is_not_nfc_is_refused(tokenizer_path):
+    ours = hastega.Tokenizer.from_file(tokenizer_path)
+    with pytest.raises(hastega.UnsupportedError):
+        hastega.encode(pa.array(["café"]), ours)
+
+
+def test_cli_bake_writes_a_packed_stream(tokenizer_path, tmp_path, capsys):
+    src, out = tmp_path / "in.parquet", tmp_path / "out" / "packed.arrow"
+    pq.write_table(pa.table({"text": TEXTS * 10}), src, compression="snappy")
+    assert main(["bake", str(src), str(tokenizer_path), str(out), "--seq-length", "128", "--eos-token", EOS]) == 0
+    stats = json.loads(capsys.readouterr().out)
+    packed = pa.ipc.open_stream(out).read_all()
+    assert stats["rows"] == len(TEXTS) * 10 and stats["sequences"] == packed.num_rows
+    assert packed.column_names == ["input_ids", "seq_lengths"]
+    assert all(len(r) <= 128 for r in packed.column("input_ids").to_pylist())
+
+
+def test_console_script_module_runs(tokenizer_path):
+    done = subprocess.run([sys.executable, "-m", "hastega.cli", "--version"], capture_output=True, text=True, timeout=60)
+    assert done.stdout.startswith("hastega ")
