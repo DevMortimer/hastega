@@ -1,0 +1,72 @@
+#+BEGIN_CENTER
+/You can just do things./
+#+END_CENTER
+
+#+TITLE: hastega
+#+OPTIONS: toc:nil num:nil
+
+Turn a Parquet column of text into packed, training-ready token sequences in one native pass.
+
+hastega is a single C++17 file plus a thin Python layer on top of PyArrow. It reads the Parquet file, tokenizes with the same ids as Hugging Face =tokenizers=, packs documents into fixed-length sequences, and writes Arrow IPC. Everything between the file and the Arrow buffers happens in C++ threads, with no worker processes and no Python objects per row.
+
+* Quickstart
+
+#+BEGIN_SRC sh
+pip install -e .
+hastega bake docs.parquet tokenizer.json packed.arrow --seq-length 2048 --eos-token "<|endoftext|>"
+python -c "import pyarrow as pa; print(pa.ipc.open_stream('packed.arrow').read_all().schema)"
+#+END_SRC
+
+The first import compiles =hastega.cpp= with your system C++ compiler (a few seconds) and caches the result. Needs Python 3.10+, =numpy=, =pyarrow=, and =g++= or =clang++= on Linux or macOS.
+
+* What it does
+
+1. *Parquet decode.* One pass over a Snappy or uncompressed string column, split across threads, writing straight into Arrow string buffers (plain and dictionary pages). Other files fall back to PyArrow.
+2. *Tokenize.* Reads =tokenizer.json= itself, then runs byte-level BPE across threads with an AVX2 fast path for ASCII and a per-thread word cache. Output ids match Hugging Face =tokenizers= exactly.
+3. *Pack.* Best-fit-decreasing packing with an O(1) two-level bitset to find the tightest sequence that still fits. Output is =input_ids= and =seq_lengths= (the length of each document inside a sequence).
+4. *Write.* Arrow buffers are handed to PyArrow without copying, then written as an Arrow IPC stream.
+
+* Python
+
+#+BEGIN_SRC python
+import hastega
+
+tok = hastega.Tokenizer.from_file("tokenizer.json")
+table = hastega.read_parquet("docs.parquet", columns=["text"])
+ids = hastega.encode(table["text"], tok, eos_id=tok.token_to_id("<|endoftext|>"))
+packed = hastega.pack(ids, 2048)          # pyarrow.Table: input_ids, seq_lengths
+hastega.bake("docs.parquet", "tokenizer.json", "packed.arrow", seq_length=2048)
+#+END_SRC
+
+* What it refuses
+
+hastega only runs what it can reproduce exactly, and raises =hastega.UnsupportedError= otherwise so you can fall back to your usual tokenizer.
+
+- Tokenizer must be byte-level BPE with the Qwen, Mistral (Tekken) or o200k split pattern, no normalizer or NFC only, no byte fallback or dropout. Unigram models and BPE models with other normalizers (for example the Gemma family) are refused at load time.
+- When the tokenizer normalizes to NFC, input text must already be NFC.
+- Null and empty rows are dropped, so the output can have fewer documents than the input has rows.
+- Windows is not supported.
+
+* Benchmarks
+
+Reference run: 100,000 FineWeb-Edu rows (about 104M tokens) on 16 pinned x86 CPUs, whole pipeline from Parquet file to packed Arrow, against the stock =datasets= plus =tokenizers= pipeline, 3 repeats, every output checked bit for bit against the stock one.
+
+| Tokenizer | Stock | hastega | Gain |
+|-----------+-------+---------+------|
+| Qwen3-4B (tokens per second) | 2.87M | 142.6M | 49.7x |
+| Nemotron 3.5 (rows per second) | 3,097 | 154,560 | 49.9x |
+
+Quick check on a laptop (Apple M5, same file, Qwen3 tokenizer, =hastega bake=): load 0.7 s, encode 3.1 s (33M tokens per second), pack 0.25 s, write 0.5 s.
+
+* Tests
+
+#+BEGIN_SRC sh
+pip install -e ".[test]"
+pytest
+#+END_SRC
+
+The tests train a small byte-level BPE with Hugging Face =tokenizers= and compare ids row by row, check packing invariants, the native Parquet reader against PyArrow, and the command line.
+
+* License
+
+Apache-2.0. Copyright 2026 Ryan Joshua Z. Gapac.
