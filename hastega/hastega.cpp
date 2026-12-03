@@ -1106,6 +1106,17 @@ bool skip_json_value(const uint8_t*& p, const uint8_t* end) {
     return true;
 }
 
+inline int parse_byte_fallback_tok(const uint8_t* s, size_t len) {
+    if (len != 6 || s[0] != '<' || s[1] != '0' || s[2] != 'x' || s[5] != '>') return -1;
+    auto hex = [](uint8_t c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    int hi = hex(s[3]), lo = hex(s[4]);
+    return (hi >= 0 && lo >= 0) ? ((hi << 4) | lo) : -1;
+}
+
 struct VocabSlot { uint64_t hash; uint32_t off; uint16_t len; uint32_t id; };
 struct PairSlot { std::atomic<uint64_t> key; uint64_t val; };
 struct AddedTok { std::string content; uint32_t id; };
@@ -1114,9 +1125,14 @@ struct BpeEngine {
     int32_t regex_mode = -1;
     bool needs_nfc = false;
     bool ignore_merges = false;
+    bool is_metaspace = false;
+    bool nl_cross_merge = false;
+    uint32_t meta_token_id = UINT32_MAX;
     uint32_t vocab_size = 0;
     uint64_t content_hash = 0;
     uint32_t byte_token_id[256];
+    uint32_t ascii_char_id[128];
+    uint8_t meta_cross_left[256] = {0};
     std::vector<uint8_t> vocab_arena;
     std::vector<VocabSlot> vocab_slots;
     uint64_t vocab_mask = 0;
@@ -1184,8 +1200,11 @@ struct MergeParseCtx {
     std::vector<size_t> slice_starts;
     std::vector<uint32_t> slice_counts;
     std::vector<uint32_t> slice_rank_bases;
+    std::vector<uint8_t> slice_meta_left;
     bool list_format = true;
     BpeEngine* eng = nullptr;
+    std::atomic<int> nl_cross{0};
+    std::atomic<int> byte_merge{0};
     std::atomic<int> err{0};
 };
 
@@ -1215,6 +1234,7 @@ void merges_parse_worker(int tid, int, void* vctx) {
     BpeEngine* eng = ctx->eng;
     std::vector<uint8_t> ta, tb, tab, raw;
     ta.reserve(64); tb.reserve(64); tab.reserve(128);
+    const bool inv_bl = !eng->is_metaspace;
     while (p < end) {
         skip_ws(p, end);
         if (p >= end) break;
@@ -1224,10 +1244,10 @@ void merges_parse_worker(int tid, int, void* vctx) {
         if (ctx->list_format) {
             if (*p != '[') { ctx->err = -10; return; }
             ++p; skip_ws(p, end); if (p >= end || *p != '"') { ctx->err = -11; return; } ++p;
-            if (!parse_json_string(p, end, ta, true, &va)) { ctx->err = -12; return; }
+            if (!parse_json_string(p, end, ta, inv_bl, &va)) { ctx->err = -12; return; }
             skip_ws(p, end); if (p >= end || *p != ',') { ctx->err = -13; return; } ++p;
             skip_ws(p, end); if (p >= end || *p != '"') { ctx->err = -14; return; } ++p;
-            if (!parse_json_string(p, end, tb, true, &vb)) { ctx->err = -15; return; }
+            if (!parse_json_string(p, end, tb, inv_bl, &vb)) { ctx->err = -15; return; }
             skip_ws(p, end); if (p >= end || *p != ']') { ctx->err = -16; return; } ++p;
         } else {
             if (*p != '"') { ctx->err = -17; return; } ++p;
@@ -1235,10 +1255,16 @@ void merges_parse_worker(int tid, int, void* vctx) {
             const uint8_t* sp = static_cast<const uint8_t*>(std::memchr(raw.data(), ' ', raw.size()));
             if (!sp) { ++rank; continue; }
             ta.clear(); tb.clear();
-            const uint8_t* q = raw.data();
-            while (q < sp) { uint32_t cp = 0; q += decode_utf8(q, sp, cp); if (cp < 324u && g_byte_level_inv[cp] >= 0) ta.push_back(static_cast<uint8_t>(g_byte_level_inv[cp])); else va = false; }
-            q = sp + 1; const uint8_t* rend = raw.data() + raw.size();
-            while (q < rend) { uint32_t cp = 0; q += decode_utf8(q, rend, cp); if (cp < 324u && g_byte_level_inv[cp] >= 0) tb.push_back(static_cast<uint8_t>(g_byte_level_inv[cp])); else vb = false; }
+            if (eng->is_metaspace) {
+                const uint8_t* rb = raw.data();
+                ta.assign(rb, sp);
+                tb.assign(sp + 1, rb + raw.size());
+            } else {
+                const uint8_t* q = raw.data();
+                while (q < sp) { uint32_t cp = 0; q += decode_utf8(q, sp, cp); if (cp < 324u && g_byte_level_inv[cp] >= 0) ta.push_back(static_cast<uint8_t>(g_byte_level_inv[cp])); else va = false; }
+                q = sp + 1; const uint8_t* rend = raw.data() + raw.size();
+                while (q < rend) { uint32_t cp = 0; q += decode_utf8(q, rend, cp); if (cp < 324u && g_byte_level_inv[cp] >= 0) tb.push_back(static_cast<uint8_t>(g_byte_level_inv[cp])); else vb = false; }
+            }
         }
         if (va && vb) {
             uint32_t ida = eng->lookup_vocab(ta.data(), ta.size());
@@ -1246,7 +1272,20 @@ void merges_parse_worker(int tid, int, void* vctx) {
             if (ida != UINT32_MAX && idb != UINT32_MAX) {
                 tab.clear(); tab.insert(tab.end(), ta.begin(), ta.end()); tab.insert(tab.end(), tb.begin(), tb.end());
                 uint32_t idm = eng->lookup_vocab(tab.data(), tab.size());
-                if (idm != UINT32_MAX) eng->insert_pair_atomic(ida, idb, rank, idm);
+                if (idm != UINT32_MAX) {
+                    eng->insert_pair_atomic(ida, idb, rank, idm);
+                    if (eng->is_metaspace) {
+                        bool b_starts_meta = tb.size() >= 3 && tb[0] == 0xE2u && tb[1] == 0x96u && tb[2] == 0x81u;
+                        bool a_ends_meta = ta.size() >= 3 && ta[ta.size() - 3] == 0xE2u && ta[ta.size() - 2] == 0x96u && ta[ta.size() - 1] == 0x81u;
+                        if (b_starts_meta && !a_ends_meta && !ta.empty()) ctx->slice_meta_left[static_cast<size_t>(tid) * 256u + ta.back()] = 1;
+                        bool a_nl = std::memchr(ta.data(), '\n', ta.size()) != nullptr;
+                        bool b_nl = std::memchr(tb.data(), '\n', tb.size()) != nullptr;
+                        if (a_nl != b_nl) ctx->nl_cross.store(1, std::memory_order_relaxed);
+                        if (parse_byte_fallback_tok(ta.data(), ta.size()) >= 0 || parse_byte_fallback_tok(tb.data(), tb.size()) >= 0) {
+                            ctx->byte_merge.store(1, std::memory_order_relaxed);
+                        }
+                    }
+                }
             }
         }
         ++rank;
@@ -1508,8 +1547,84 @@ struct SlabArena {
     void commit(size_t n) { slabs.back().used += n; }
 };
 
+inline const uint8_t* next_metaspace_end(const BpeEngine& eng, const uint8_t* pos, const uint8_t* end) {
+    if (!eng.nl_cross_merge && *pos == '\n') {
+        const uint8_t* p = pos + 1;
+        while (p < end && *p == '\n') ++p;
+        return p;
+    }
+    const uint8_t* p = pos;
+    while (p < end && *p == ' ') ++p;
+    while (p < end) {
+        uint8_t c = *p;
+        if (c == ' ') {
+            uint8_t prev = p[-1];
+            if (prev != ' ' && !eng.meta_cross_left[prev] &&
+                !(p - pos >= 3 && p[-3] == 0xE2u && p[-2] == 0x96u && prev == 0x81u)) {
+                return p;
+            }
+            while (p < end && *p == ' ') ++p;
+            continue;
+        }
+        if (c == '\n' && !eng.nl_cross_merge) return p;
+        ++p;
+    }
+    return p;
+}
+
+inline int init_metaspace_syms(const BpeEngine& eng, const uint8_t* ptr, size_t len, uint32_t* syms) {
+    const uint8_t* q = ptr;
+    const uint8_t* end = ptr + len;
+    int n = 0;
+    while (q < end) {
+        uint8_t b = *q;
+        if (b < 0x80u) {
+            if (b == ' ') syms[n++] = eng.meta_token_id;
+            else { uint32_t cid = eng.ascii_char_id[b]; syms[n++] = (cid != UINT32_MAX) ? cid : eng.byte_token_id[b]; }
+            ++q;
+        } else {
+            uint32_t cp = 0;
+            int step = decode_utf8(q, end, cp);
+            uint32_t vid = eng.lookup_vocab(q, static_cast<size_t>(step));
+            if (vid != UINT32_MAX) syms[n++] = vid;
+            else for (int k = 0; k < step; ++k) syms[n++] = eng.byte_token_id[q[k]];
+            q += step;
+        }
+    }
+    return n;
+}
+
+inline int bpe_merge_inline(const BpeEngine& eng, uint32_t* syms, uint32_t* pr, uint32_t* pm, int n) {
+    for (int i = 0; i + 1 < n; ++i) {
+        uint32_t r, m;
+        if (eng.lookup_pair(syms[i], syms[i + 1], r, m)) { pr[i] = r; pm[i] = m; }
+        else pr[i] = UINT32_MAX;
+    }
+    while (n > 1) {
+        uint32_t best_rank = UINT32_MAX;
+        int best_pos = -1;
+        for (int i = 0; i + 1 < n; ++i) if (pr[i] < best_rank) { best_rank = pr[i]; best_pos = i; }
+        if (best_pos < 0) break;
+        syms[best_pos] = pm[best_pos];
+        --n;
+        for (int i = best_pos + 1; i < n; ++i) syms[i] = syms[i + 1];
+        for (int i = best_pos + 1; i + 1 < n; ++i) { pr[i] = pr[i + 1]; pm[i] = pm[i + 1]; }
+        if (best_pos > 0) {
+            uint32_t r, m;
+            if (eng.lookup_pair(syms[best_pos - 1], syms[best_pos], r, m)) { pr[best_pos - 1] = r; pm[best_pos - 1] = m; }
+            else pr[best_pos - 1] = UINT32_MAX;
+        }
+        if (best_pos + 1 < n) {
+            uint32_t r, m;
+            if (eng.lookup_pair(syms[best_pos], syms[best_pos + 1], r, m)) { pr[best_pos] = r; pm[best_pos] = m; }
+            else pr[best_pos] = UINT32_MAX;
+        }
+    }
+    return n;
+}
+
 // Direct pointer-writing BPE encoder (zero std::vector::push_back overhead!).
-// Caller guarantees out has at least len bytes (tokens <= bytes for byte-level BPE!).
+// Caller guarantees out has at least len tokens (tokens <= UTF-8 bytes for both ByteLevel and Metaspace+byte_fallback).
 inline void bpe_encode_piece_direct(
     const BpeEngine& eng,
     const uint8_t* ptr,
@@ -1518,7 +1633,14 @@ inline void bpe_encode_piece_direct(
     int32_t*& out
 ) {
     if (len == 0) return;
-    if (len == 1) { *out++ = static_cast<int32_t>(eng.byte_token_id[ptr[0]]); return; }
+    if (len == 1) {
+        if (!eng.is_metaspace) { *out++ = static_cast<int32_t>(eng.byte_token_id[ptr[0]]); return; }
+        uint8_t b = ptr[0];
+        uint32_t id = (b == ' ') ? eng.meta_token_id
+            : ((b < 0x80u && eng.ascii_char_id[b] != UINT32_MAX) ? eng.ascii_char_id[b] : eng.byte_token_id[b]);
+        *out++ = static_cast<int32_t>(id);
+        return;
+    }
 
     if (len <= 8) {
         uint64_t w = load_le_small(ptr, len);
@@ -1544,35 +1666,9 @@ inline void bpe_encode_piece_direct(
             }
         }
         uint32_t syms[8], pr[8], pm[8];
-        int n = static_cast<int>(len);
-        for (int i = 0; i < n; ++i) syms[i] = eng.byte_token_id[ptr[i]];
-        for (int i = 0; i + 1 < n; ++i) {
-            uint32_t r, m;
-            if (eng.lookup_pair(syms[i], syms[i + 1], r, m)) { pr[i] = r; pm[i] = m; }
-            else pr[i] = UINT32_MAX;
-        }
-        while (n > 1) {
-            uint32_t best_rank = UINT32_MAX;
-            int best_pos = -1;
-            for (int i = 0; i + 1 < n; ++i) {
-                if (pr[i] < best_rank) { best_rank = pr[i]; best_pos = i; }
-            }
-            if (best_pos < 0) break;
-            syms[best_pos] = pm[best_pos];
-            --n;
-            for (int i = best_pos + 1; i < n; ++i) syms[i] = syms[i + 1];
-            for (int i = best_pos + 1; i + 1 < n; ++i) { pr[i] = pr[i + 1]; pm[i] = pm[i + 1]; }
-            if (best_pos > 0) {
-                uint32_t r, m;
-                if (eng.lookup_pair(syms[best_pos - 1], syms[best_pos], r, m)) { pr[best_pos - 1] = r; pm[best_pos - 1] = m; }
-                else pr[best_pos - 1] = UINT32_MAX;
-            }
-            if (best_pos + 1 < n) {
-                uint32_t r, m;
-                if (eng.lookup_pair(syms[best_pos], syms[best_pos + 1], r, m)) { pr[best_pos] = r; pm[best_pos] = m; }
-                else pr[best_pos] = UINT32_MAX;
-            }
-        }
+        int n = eng.is_metaspace ? init_metaspace_syms(eng, ptr, len, syms) : static_cast<int>(len);
+        if (!eng.is_metaspace) for (int i = 0; i < n; ++i) syms[i] = eng.byte_token_id[ptr[i]];
+        n = bpe_merge_inline(eng, syms, pr, pm, n);
         if (n <= 2 && syms[0] < 0x1000000u && (n == 1 || syms[1] < 0x1000000u)) {
             sl.w = w;
             uint64_t t1 = (n == 2) ? static_cast<uint64_t>(syms[1]) : 0ULL;
@@ -1607,35 +1703,9 @@ inline void bpe_encode_piece_direct(
 
     if (len <= 64) {
         uint32_t syms[64], pr[64], pm[64];
-        int n = static_cast<int>(len);
-        for (int i = 0; i < n; ++i) syms[i] = eng.byte_token_id[ptr[i]];
-        for (int i = 0; i + 1 < n; ++i) {
-            uint32_t r, m;
-            if (eng.lookup_pair(syms[i], syms[i + 1], r, m)) { pr[i] = r; pm[i] = m; }
-            else pr[i] = UINT32_MAX;
-        }
-        while (n > 1) {
-            uint32_t best_rank = UINT32_MAX;
-            int best_pos = -1;
-            for (int i = 0; i + 1 < n; ++i) {
-                if (pr[i] < best_rank) { best_rank = pr[i]; best_pos = i; }
-            }
-            if (best_pos < 0) break;
-            syms[best_pos] = pm[best_pos];
-            --n;
-            for (int i = best_pos + 1; i < n; ++i) syms[i] = syms[i + 1];
-            for (int i = best_pos + 1; i + 1 < n; ++i) { pr[i] = pr[i + 1]; pm[i] = pm[i + 1]; }
-            if (best_pos > 0) {
-                uint32_t r, m;
-                if (eng.lookup_pair(syms[best_pos - 1], syms[best_pos], r, m)) { pr[best_pos - 1] = r; pm[best_pos - 1] = m; }
-                else pr[best_pos - 1] = UINT32_MAX;
-            }
-            if (best_pos + 1 < n) {
-                uint32_t r, m;
-                if (eng.lookup_pair(syms[best_pos], syms[best_pos + 1], r, m)) { pr[best_pos] = r; pm[best_pos] = m; }
-                else pr[best_pos] = UINT32_MAX;
-            }
-        }
+        int n = eng.is_metaspace ? init_metaspace_syms(eng, ptr, len, syms) : static_cast<int>(len);
+        if (!eng.is_metaspace) for (int i = 0; i < n; ++i) syms[i] = eng.byte_token_id[ptr[i]];
+        n = bpe_merge_inline(eng, syms, pr, pm, n);
         if (mslot && n <= 4) {
             mslot->hash = h; mslot->blen = static_cast<uint8_t>(len); mslot->ntoks = static_cast<uint8_t>(n);
             for (int i = 0; i < n; ++i) mslot->toks[i] = syms[i];
@@ -1646,18 +1716,25 @@ inline void bpe_encode_piece_direct(
     }
 
     std::vector<uint32_t> sym(len);
-    std::vector<int32_t> prev(len), next(len);
-    for (size_t i = 0; i < len; ++i) {
-        sym[i] = eng.byte_token_id[ptr[i]];
+    size_t n = len;
+    if (eng.is_metaspace) {
+        n = static_cast<size_t>(init_metaspace_syms(eng, ptr, len, sym.data()));
+        sym.resize(n);
+    } else {
+        for (size_t i = 0; i < len; ++i) sym[i] = eng.byte_token_id[ptr[i]];
+    }
+    if (n == 0) return;
+    std::vector<int32_t> prev(n), next(n);
+    for (size_t i = 0; i < n; ++i) {
         prev[i] = static_cast<int32_t>(i) - 1;
-        next[i] = (i + 1 < len) ? static_cast<int32_t>(i + 1) : -1;
+        next[i] = (i + 1 < n) ? static_cast<int32_t>(i + 1) : -1;
     }
     struct HeapItem {
         uint32_t rank; int32_t pos; uint32_t merged;
         bool operator>(const HeapItem& o) const { return (rank != o.rank) ? (rank > o.rank) : (pos > o.pos); }
     };
     std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
-    for (size_t i = 0; i + 1 < len; ++i) {
+    for (size_t i = 0; i + 1 < n; ++i) {
         uint32_t r, m;
         if (eng.lookup_pair(sym[i], sym[i + 1], r, m)) pq.push({r, static_cast<int32_t>(i), m});
     }
@@ -1680,6 +1757,14 @@ inline void bpe_encode_piece_direct(
 }
 
 inline void encode_segment(const BpeEngine& eng, const uint8_t* p, const uint8_t* end, ThreadCaches& tc, int32_t*& out) {
+    if (eng.is_metaspace) {
+        while (p < end) {
+            const uint8_t* pe = next_metaspace_end(eng, p, end);
+            bpe_encode_piece_direct(eng, p, static_cast<size_t>(pe - p), tc, out);
+            p = pe;
+        }
+        return;
+    }
     const int32_t mode = eng.regex_mode;
     while (p < end) {
         const uint8_t* pe = next_pretok_end(p, end, mode);
@@ -1919,12 +2004,15 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
     auto* eng = new BpeEngine();
     eng->content_hash = hash_bytes(buf, fsize);
     for (int i = 0; i < 256; ++i) eng->byte_token_id[i] = UINT32_MAX;
+    for (int i = 0; i < 128; ++i) eng->ascii_char_id[i] = UINT32_MAX;
 
     const uint8_t* p = buf; skip_ws(p, end);
     if (p >= end || *p != '{') { delete eng; ::munmap(mapped, fsize); return nullptr; }
     ++p;
+    const uint8_t *vocab_start = nullptr, *vocab_end = nullptr;
     const uint8_t *merges_start = nullptr, *merges_end = nullptr;
     bool merges_list_fmt = true, got_vocab = false, is_bpe = false;
+    bool has_byte_fallback = false, has_fuse_unk = false, metaspace_pretok_ok = false;
     bool ok_meta = true;
     std::vector<uint8_t> key_buf, str_buf;
     key_buf.reserve(128); str_buf.reserve(512);
@@ -1934,115 +2022,106 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
         if (static_cast<size_t>(end - p) >= ln && std::memcmp(p, lit, ln) == 0) { p += ln; return true; }
         return false;
     };
+    auto read_str = [&](std::string& out) -> bool {
+        if (p >= end || *p != '"') { ok_meta = false; return false; }
+        ++p;
+        if (!parse_json_string(p, end, str_buf, false)) { ok_meta = false; return false; }
+        out.assign(reinterpret_cast<const char*>(str_buf.data()), str_buf.size());
+        return true;
+    };
+    auto next_field = [&](std::string& out_k) -> bool {
+        while (p < end && ok_meta) {
+            skip_ws(p, end);
+            if (p >= end) { ok_meta = false; return false; }
+            if (*p == '}') { ++p; return false; }
+            if (*p == ',') { ++p; continue; }
+            if (*p != '"') { ok_meta = false; return false; }
+            ++p;
+            if (!parse_json_string(p, end, key_buf, false)) { ok_meta = false; return false; }
+            skip_ws(p, end);
+            if (p >= end || *p != ':') { ok_meta = false; return false; }
+            ++p; skip_ws(p, end);
+            out_k.assign(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
+            return true;
+        }
+        return false;
+    };
 
-    while (p < end && ok_meta) {
-        skip_ws(p, end); if (p >= end || *p == '}') break;
-        if (*p == ',') { ++p; continue; }
-        if (*p != '"') { ok_meta = false; break; } ++p;
-        if (!parse_json_string(p, end, key_buf, false)) { ok_meta = false; break; }
-        skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; }
-        ++p; skip_ws(p, end);
-        std::string key(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
+    std::string key, k2, k3, k4;
+    while (next_field(key)) {
         if (key == "truncation" || key == "padding") {
-            if (!match_lit("null")) { ok_meta = false; break; }
+            if (!match_lit("null")) ok_meta = false;
         } else if (key == "normalizer") {
             if (match_lit("null")) {
                 eng->needs_nfc = false;
             } else if (p < end && *p == '{') {
                 ++p;
-                bool got_nfc = false;
-                while (p < end) {
-                    skip_ws(p, end); if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                    if (*p == ',') { ++p; continue; }
-                    if (*p != '"') { ok_meta = false; break; } ++p;
-                    if (!parse_json_string(p, end, key_buf, false)) { ok_meta = false; break; }
-                    skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; } ++p; skip_ws(p, end);
-                    std::string nk(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
-                    if (nk == "type" && p < end && *p == '"') {
+                std::string ntype, npat_str, ncontent;
+                bool has_npat = false, has_ncontent = false;
+                while (next_field(k2)) {
+                    if (k2 == "type") read_str(ntype);
+                    else if (k2 == "content") { if (read_str(ncontent)) has_ncontent = true; }
+                    else if (k2 == "pattern" && p < end && *p == '{') {
                         ++p;
-                        if (!parse_json_string(p, end, str_buf, false)) { ok_meta = false; break; }
-                        if (str_buf.size() == 3 && std::memcmp(str_buf.data(), "NFC", 3) == 0) got_nfc = true;
-                        else { ok_meta = false; break; }
-                    } else { ok_meta = false; break; }
-                }
-                if (!got_nfc) { ok_meta = false; break; }
-                eng->needs_nfc = true;
-            } else { ok_meta = false; break; }
-        } else if (key == "pre_tokenizer") {
-            if (p >= end || *p != '{') { ok_meta = false; break; }
-            ++p;
-            bool is_seq = false;
-            int n_sub = 0;
-            bool got_split = false, got_bl = false;
-            while (p < end && ok_meta) {
-                skip_ws(p, end); if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                if (*p == ',') { ++p; continue; }
-                if (*p != '"') { ok_meta = false; break; } ++p;
-                if (!parse_json_string(p, end, key_buf, false)) { ok_meta = false; break; }
-                skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; } ++p; skip_ws(p, end);
-                std::string pk(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
-                if (pk == "type" && p < end && *p == '"') {
-                    ++p; parse_json_string(p, end, str_buf, false);
-                    is_seq = (str_buf.size() == 8 && std::memcmp(str_buf.data(), "Sequence", 8) == 0);
-                } else if (pk == "pretokenizers" && p < end && *p == '[') {
-                    ++p;
-                    while (p < end && ok_meta) {
-                        skip_ws(p, end); if (p >= end || *p == ']') { if (p < end) ++p; break; }
-                        if (*p == ',') { ++p; continue; }
-                        if (*p != '{') { ok_meta = false; break; } ++p;
-                        ++n_sub;
-                        std::string stype, regex_s, behavior_s;
-                        bool invert_b = false, add_ps = false, use_rx = false;
-                        while (p < end && ok_meta) {
-                            skip_ws(p, end); if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                            if (*p == ',') { ++p; continue; }
-                            if (*p != '"') { ok_meta = false; break; } ++p;
-                            if (!parse_json_string(p, end, key_buf, false)) { ok_meta = false; break; }
-                            skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; } ++p; skip_ws(p, end);
-                            std::string fk(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
-                            if (fk == "type" && p < end && *p == '"') {
-                                ++p; parse_json_string(p, end, str_buf, false);
-                                stype.assign(reinterpret_cast<const char*>(str_buf.data()), str_buf.size());
-                            } else if (fk == "behavior" && p < end && *p == '"') {
-                                ++p; parse_json_string(p, end, str_buf, false);
-                                behavior_s.assign(reinterpret_cast<const char*>(str_buf.data()), str_buf.size());
-                            } else if (fk == "invert") {
-                                if (p < end && *p == 't') invert_b = true;
-                                skip_json_value(p, end);
-                            } else if (fk == "add_prefix_space") {
-                                if (p < end && *p == 't') add_ps = true;
-                                skip_json_value(p, end);
-                            } else if (fk == "use_regex") {
-                                if (p < end && *p == 't') use_rx = true;
-                                skip_json_value(p, end);
-                            } else if (fk == "pattern" && p < end && *p == '{') {
-                                ++p;
-                                while (p < end) {
-                                    skip_ws(p, end); if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                                    if (*p == ',') { ++p; continue; }
-                                    if (*p != '"') { ok_meta = false; break; } ++p;
-                                    parse_json_string(p, end, key_buf, false);
-                                    skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; } ++p; skip_ws(p, end);
-                                    std::string ptk(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
-                                    if (ptk == "Regex" && p < end && *p == '"') {
-                                        ++p; parse_json_string(p, end, str_buf, false);
-                                        regex_s.assign(reinterpret_cast<const char*>(str_buf.data()), str_buf.size());
-                                    } else skip_json_value(p, end);
-                                }
-                            } else skip_json_value(p, end);
-                        }
-                        if (n_sub == 1 && stype == "Split" && behavior_s == "Isolated" && !invert_b) {
-                            if (regex_s == kRegexQwen23) { eng->regex_mode = 0; got_split = true; }
-                            else if (regex_s == kRegexTekken) { eng->regex_mode = 1; got_split = true; }
-                            else if (regex_s == kRegexO200k) { eng->regex_mode = 2; got_split = true; }
+                        while (next_field(k3)) {
+                            if (k3 == "String") { if (read_str(npat_str)) has_npat = true; }
                             else ok_meta = false;
-                        } else if (n_sub == 2 && stype == "ByteLevel" && !add_ps && !use_rx) {
-                            got_bl = true;
-                        } else ok_meta = false;
-                    }
-                } else skip_json_value(p, end);
-            }
-            if (!is_seq || n_sub != 2 || !got_split || !got_bl) ok_meta = false;
+                        }
+                    } else ok_meta = false;
+                }
+                if (ntype == "NFC" && !has_npat && !has_ncontent) eng->needs_nfc = true;
+                else if (ntype == "Replace" && has_npat && has_ncontent && npat_str == " " && ncontent == "\xE2\x96\x81") {
+                    eng->is_metaspace = true; eng->needs_nfc = false;
+                } else ok_meta = false;
+            } else ok_meta = false;
+        } else if (key == "pre_tokenizer") {
+            if (match_lit("null")) {
+                metaspace_pretok_ok = true;
+            } else if (p < end && *p == '{') {
+                ++p;
+                std::string top_type, top_beh, top_pat_str;
+                bool top_inv = false, got_split = false, got_bl = false;
+                int n_sub = 0;
+                while (next_field(k2)) {
+                    if (k2 == "type") read_str(top_type);
+                    else if (k2 == "behavior") read_str(top_beh);
+                    else if (k2 == "invert") { if (p < end && *p == 't') top_inv = true; skip_json_value(p, end); }
+                    else if (k2 == "pattern" && p < end && *p == '{') {
+                        ++p;
+                        while (next_field(k3)) { if (k3 == "String") read_str(top_pat_str); else skip_json_value(p, end); }
+                    } else if (k2 == "pretokenizers" && p < end && *p == '[') {
+                        ++p;
+                        while (p < end && ok_meta) {
+                            skip_ws(p, end); if (p >= end || *p == ']') { if (p < end) ++p; break; }
+                            if (*p == ',') { ++p; continue; }
+                            if (*p != '{') { ok_meta = false; break; } ++p; ++n_sub;
+                            std::string stype, regex_s, behavior_s;
+                            bool invert_b = false, add_ps = false, use_rx = false;
+                            while (next_field(k3)) {
+                                if (k3 == "type") read_str(stype);
+                                else if (k3 == "behavior") read_str(behavior_s);
+                                else if (k3 == "invert") { if (p < end && *p == 't') invert_b = true; skip_json_value(p, end); }
+                                else if (k3 == "add_prefix_space") { if (p < end && *p == 't') add_ps = true; skip_json_value(p, end); }
+                                else if (k3 == "use_regex") { if (p < end && *p == 't') use_rx = true; skip_json_value(p, end); }
+                                else if (k3 == "pattern" && p < end && *p == '{') {
+                                    ++p;
+                                    while (next_field(k4)) { if (k4 == "Regex") read_str(regex_s); else skip_json_value(p, end); }
+                                } else skip_json_value(p, end);
+                            }
+                            if (n_sub == 1 && stype == "Split" && behavior_s == "Isolated" && !invert_b) {
+                                if (regex_s == kRegexQwen23) { eng->regex_mode = 0; got_split = true; }
+                                else if (regex_s == kRegexTekken) { eng->regex_mode = 1; got_split = true; }
+                                else if (regex_s == kRegexO200k) { eng->regex_mode = 2; got_split = true; }
+                                else ok_meta = false;
+                            } else if (n_sub == 2 && stype == "ByteLevel" && !add_ps && !use_rx) got_bl = true;
+                            else ok_meta = false;
+                        }
+                    } else skip_json_value(p, end);
+                }
+                if (top_type == "Sequence") { if (n_sub != 2 || !got_split || !got_bl) ok_meta = false; }
+                else if (top_type == "Split" && top_pat_str == " " && top_beh == "MergedWithPrevious" && !top_inv) metaspace_pretok_ok = true;
+                else ok_meta = false;
+            } else ok_meta = false;
         } else if (key == "added_tokens") {
             if (p >= end || *p != '[') { ok_meta = false; break; } ++p;
             while (p < end && ok_meta) {
@@ -2050,20 +2129,10 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
                 if (*p == ',') { ++p; continue; }
                 if (*p != '{') { ok_meta = false; break; } ++p;
                 uint32_t aid = UINT32_MAX; std::string content; bool unsup = false;
-                while (p < end) {
-                    skip_ws(p, end); if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                    if (*p == ',') { ++p; continue; }
-                    if (*p != '"') { ok_meta = false; break; } ++p;
-                    if (!parse_json_string(p, end, key_buf, false)) { ok_meta = false; break; }
-                    skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; }
-                    ++p; skip_ws(p, end);
-                    std::string ak(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
-                    if (ak == "id") parse_json_uint(p, end, aid);
-                    else if (ak == "content") {
-                        if (p >= end || *p != '"') { ok_meta = false; break; } ++p;
-                        if (!parse_json_string(p, end, str_buf, false)) { ok_meta = false; break; }
-                        content.assign(reinterpret_cast<const char*>(str_buf.data()), str_buf.size());
-                    } else if (ak == "lstrip" || ak == "rstrip" || ak == "single_word" || ak == "normalized") {
+                while (next_field(k2)) {
+                    if (k2 == "id") parse_json_uint(p, end, aid);
+                    else if (k2 == "content") read_str(content);
+                    else if (k2 == "lstrip" || k2 == "rstrip" || k2 == "single_word" || k2 == "normalized") {
                         if (p < end && *p == 't') unsup = true;
                         skip_json_value(p, end);
                     } else skip_json_value(p, end);
@@ -2073,71 +2142,29 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
             }
         } else if (key == "model") {
             if (p >= end || *p != '{') { ok_meta = false; break; } ++p;
-            while (p < end && ok_meta) {
-                skip_ws(p, end); if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                if (*p == ',') { ++p; continue; }
-                if (*p != '"') { ok_meta = false; break; } ++p;
-                if (!parse_json_string(p, end, key_buf, false)) { ok_meta = false; break; }
-                skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; }
-                ++p; skip_ws(p, end);
-                std::string mk(reinterpret_cast<const char*>(key_buf.data()), key_buf.size());
-                if (mk == "type" && p < end && *p == '"') {
-                    ++p; parse_json_string(p, end, str_buf, false);
-                    is_bpe = (str_buf.size() == 3 && std::memcmp(str_buf.data(), "BPE", 3) == 0);
-                    if (!is_bpe) ok_meta = false;
-                } else if (mk == "dropout") {
+            while (next_field(k2)) {
+                if (k2 == "type") {
+                    std::string mtype;
+                    if (read_str(mtype) && mtype == "BPE") is_bpe = true; else ok_meta = false;
+                } else if (k2 == "dropout") {
                     if (!match_lit("null")) ok_meta = false;
-                } else if (mk == "byte_fallback" || mk == "fuse_unk") {
-                    if (p < end && *p == 't') ok_meta = false;
+                } else if (k2 == "byte_fallback") {
+                    if (p < end && *p == 't') has_byte_fallback = true;
                     skip_json_value(p, end);
-                } else if (mk == "continuing_subword_prefix" || mk == "end_of_word_suffix") {
-                    if (match_lit("null")) {}
-                    else if (p < end && *p == '"') {
-                        ++p; parse_json_string(p, end, str_buf, false);
-                        if (!str_buf.empty()) ok_meta = false;
-                    } else ok_meta = false;
-                } else if (mk == "ignore_merges") {
+                } else if (k2 == "fuse_unk") {
+                    if (p < end && *p == 't') has_fuse_unk = true;
+                    skip_json_value(p, end);
+                } else if (k2 == "continuing_subword_prefix" || k2 == "end_of_word_suffix") {
+                    if (!match_lit("null")) { std::string s; if (!read_str(s) || !s.empty()) ok_meta = false; }
+                } else if (k2 == "ignore_merges") {
                     if (p < end && *p == 't') eng->ignore_merges = true;
                     skip_json_value(p, end);
-                } else if (mk == "vocab") {
-                    if (p >= end || *p != '{') { ok_meta = false; break; } ++p;
-                    size_t vcap = 524288;
-                    eng->vocab_slots.assign(vcap, {0, 0, 0, UINT32_MAX});
-                    eng->vocab_mask = vcap - 1;
-                    eng->vocab_arena.reserve(4 * 1024 * 1024);
-                    uint32_t vcount = 0, max_id = 0;
-                    while (p < end) {
-                        skip_ws(p, end); if (p >= end || *p == '}') { if (p < end) ++p; break; }
-                        if (*p == ',') { ++p; continue; }
-                        if (*p != '"') { ok_meta = false; break; } ++p;
-                        bool vbl = true;
-                        if (!parse_json_string(p, end, str_buf, true, &vbl)) { ok_meta = false; break; }
-                        skip_ws(p, end); if (p >= end || *p != ':') { ok_meta = false; break; } ++p;
-                        uint32_t tid = 0;
-                        if (!parse_json_uint(p, end, tid)) { ok_meta = false; break; }
-                        if (tid > max_id) max_id = tid;
-                        if (vbl && !str_buf.empty() && str_buf.size() <= 65535) {
-                            if (vcount * 2 >= vcap) {
-                                size_t ncap = vcap * 2;
-                                std::vector<VocabSlot> nslots(ncap, {0, 0, 0, UINT32_MAX});
-                                uint64_t nmask = ncap - 1;
-                                for (const auto& s : eng->vocab_slots) {
-                                    if (s.id != UINT32_MAX) { uint64_t ni = s.hash & nmask; while (nslots[ni].id != UINT32_MAX) ni = (ni + 1) & nmask; nslots[ni] = s; }
-                                }
-                                eng->vocab_slots.swap(nslots); vcap = ncap; eng->vocab_mask = nmask;
-                            }
-                            if (str_buf.size() == 1) eng->byte_token_id[str_buf[0]] = tid;
-                            uint32_t aoff = static_cast<uint32_t>(eng->vocab_arena.size());
-                            eng->vocab_arena.insert(eng->vocab_arena.end(), str_buf.begin(), str_buf.end());
-                            uint64_t h = hash_bytes(str_buf.data(), str_buf.size());
-                            uint64_t idx = h & eng->vocab_mask;
-                            while (eng->vocab_slots[idx].id != UINT32_MAX) idx = (idx + 1) & eng->vocab_mask;
-                            eng->vocab_slots[idx] = {h, aoff, static_cast<uint16_t>(str_buf.size()), tid};
-                            ++vcount;
-                        }
-                    }
-                    eng->vocab_size = max_id + 1; got_vocab = true;
-                } else if (mk == "merges") {
+                } else if (k2 == "vocab") {
+                    if (p >= end || *p != '{') { ok_meta = false; break; }
+                    vocab_start = p;
+                    if (!skip_json_value(p, end)) { ok_meta = false; break; }
+                    vocab_end = p; got_vocab = true;
+                } else if (k2 == "merges") {
                     if (p >= end || *p != '[') { ok_meta = false; break; } ++p;
                     skip_ws(p, end); merges_start = p; merges_list_fmt = (p < end && *p == '[');
                     int depth = 1;
@@ -2152,10 +2179,66 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
             }
         } else skip_json_value(p, end);
     }
-    if (!ok_meta || !is_bpe || eng->regex_mode < 0 || !got_vocab || !merges_start || !merges_end) {
+    if (eng->is_metaspace) {
+        if (!metaspace_pretok_ok || eng->regex_mode >= 0 || !has_byte_fallback || eng->ignore_merges) ok_meta = false;
+        else eng->regex_mode = 3;
+    } else {
+        if (eng->regex_mode < 0 || has_byte_fallback || has_fuse_unk) ok_meta = false;
+    }
+    if (!ok_meta || !is_bpe || !got_vocab || !vocab_start || !vocab_end || !merges_start || !merges_end) {
         delete eng; ::munmap(mapped, fsize); return nullptr;
     }
+
+    // Parse vocab now that is_metaspace is known regardless of JSON top-level key order
+    {
+        const uint8_t* vp = vocab_start + 1;
+        const bool inv_bl = !eng->is_metaspace;
+        size_t vcap = 524288;
+        eng->vocab_slots.assign(vcap, {0, 0, 0, UINT32_MAX});
+        eng->vocab_mask = vcap - 1;
+        eng->vocab_arena.reserve(4 * 1024 * 1024);
+        uint32_t vcount = 0, max_id = 0;
+        while (vp < vocab_end && ok_meta) {
+            skip_ws(vp, vocab_end); if (vp >= vocab_end || *vp == '}') break;
+            if (*vp == ',') { ++vp; continue; }
+            if (*vp != '"') { ok_meta = false; break; } ++vp;
+            bool vbl = true;
+            if (!parse_json_string(vp, vocab_end, str_buf, inv_bl, &vbl)) { ok_meta = false; break; }
+            skip_ws(vp, vocab_end); if (vp >= vocab_end || *vp != ':') { ok_meta = false; break; } ++vp;
+            uint32_t tid = 0;
+            if (!parse_json_uint(vp, vocab_end, tid)) { ok_meta = false; break; }
+            if (tid > max_id) max_id = tid;
+            if (vbl && !str_buf.empty() && str_buf.size() <= 65535) {
+                if (vcount * 2 >= vcap) {
+                    size_t ncap = vcap * 2;
+                    std::vector<VocabSlot> nslots(ncap, {0, 0, 0, UINT32_MAX});
+                    uint64_t nmask = ncap - 1;
+                    for (const auto& s : eng->vocab_slots) {
+                        if (s.id != UINT32_MAX) { uint64_t ni = s.hash & nmask; while (nslots[ni].id != UINT32_MAX) ni = (ni + 1) & nmask; nslots[ni] = s; }
+                    }
+                    eng->vocab_slots.swap(nslots); vcap = ncap; eng->vocab_mask = nmask;
+                }
+                if (!eng->is_metaspace) {
+                    if (str_buf.size() == 1) eng->byte_token_id[str_buf[0]] = tid;
+                } else {
+                    if (str_buf.size() == 1 && str_buf[0] < 0x80u) eng->ascii_char_id[str_buf[0]] = tid;
+                    else if (str_buf.size() == 3 && str_buf[0] == 0xE2u && str_buf[1] == 0x96u && str_buf[2] == 0x81u) eng->meta_token_id = tid;
+                    else { int bf = parse_byte_fallback_tok(str_buf.data(), str_buf.size()); if (bf >= 0) eng->byte_token_id[bf] = tid; }
+                }
+                uint32_t aoff = static_cast<uint32_t>(eng->vocab_arena.size());
+                eng->vocab_arena.insert(eng->vocab_arena.end(), str_buf.begin(), str_buf.end());
+                uint64_t h = hash_bytes(str_buf.data(), str_buf.size());
+                uint64_t idx = h & eng->vocab_mask;
+                while (eng->vocab_slots[idx].id != UINT32_MAX) idx = (idx + 1) & eng->vocab_mask;
+                eng->vocab_slots[idx] = {h, aoff, static_cast<uint16_t>(str_buf.size()), tid};
+                ++vcount;
+            }
+        }
+        if (!ok_meta) { delete eng; ::munmap(mapped, fsize); return nullptr; }
+        eng->vocab_size = max_id + 1;
+    }
     for (int i = 0; i < 256; ++i) if (eng->byte_token_id[i] == UINT32_MAX) { delete eng; ::munmap(mapped, fsize); return nullptr; }
+    if (eng->is_metaspace && eng->meta_token_id == UINT32_MAX) { delete eng; ::munmap(mapped, fsize); return nullptr; }
 
     // Exact vocab_size matching len(AutoTokenizer) = max(vocab_id, added_id) + 1 (or count of distinct ids)
     uint32_t max_all_id = (eng->vocab_size > 0) ? (eng->vocab_size - 1) : 0;
@@ -2176,6 +2259,14 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
         uint32_t p2 = (static_cast<uint32_t>(b0) << 8) | static_cast<uint32_t>(b1);
         eng->added_bloom2[p2 >> 6] |= (1ULL << (p2 & 63));
         eng->added_by_first[b0].push_back(i);
+    }
+    for (int b = 0; b < 256; ++b) {
+        auto& v = eng->added_by_first[b];
+        if (v.size() > 1) {
+            std::sort(v.begin(), v.end(), [&](uint32_t a, uint32_t c) {
+                return eng->added[a].content.size() > eng->added[c].content.size();
+            });
+        }
     }
 
     size_t mlen = static_cast<size_t>(merges_end - merges_start);
@@ -2203,6 +2294,7 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
     int actual_nt = static_cast<int>(mctx.slice_starts.size()) - 1;
     mctx.slice_counts.assign(static_cast<size_t>(actual_nt), 0);
     mctx.slice_rank_bases.assign(static_cast<size_t>(actual_nt), 0);
+    if (eng->is_metaspace) mctx.slice_meta_left.assign(static_cast<size_t>(actual_nt) * 256u, 0);
     run_parallel(actual_nt, merges_count_worker, &mctx);
     if (mctx.err.load() != 0) { delete eng; ::munmap(mapped, fsize); return nullptr; }
 
@@ -2216,6 +2308,17 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
     run_parallel(actual_nt, merges_parse_worker, &mctx);
     ::munmap(mapped, fsize);
     if (mctx.err.load() != 0) { delete eng; return nullptr; }
+    if (eng->is_metaspace) {
+        if (mctx.byte_merge.load() != 0) {
+            eng->nl_cross_merge = true;
+            std::memset(eng->meta_cross_left, 1, sizeof(eng->meta_cross_left));
+        } else {
+            eng->nl_cross_merge = (mctx.nl_cross.load() != 0);
+            for (int t = 0; t < actual_nt; ++t) {
+                for (int b = 0; b < 256; ++b) eng->meta_cross_left[b] |= mctx.slice_meta_left[static_cast<size_t>(t) * 256u + static_cast<size_t>(b)];
+            }
+        }
+    }
     return eng;
 }
 

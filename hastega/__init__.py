@@ -20,7 +20,7 @@ __version__ = "0.1.0"
 
 
 class Tokenizer:
-    """A byte-level BPE ``tokenizer.json`` parsed natively; raises UnsupportedError for anything else."""
+    """A supported BPE ``tokenizer.json`` parsed natively; raises UnsupportedError for anything else."""
 
     def __init__(self, handle: int, lib: ctypes.CDLL) -> None:
         self._handle = handle
@@ -31,7 +31,7 @@ class Tokenizer:
         lib = n.load()
         handle = lib.hastega_bpe_load_auto(os.fsencode(path), n.thread_count(threads))
         if not handle:
-            raise UnsupportedError(f"{path}: not a byte-level BPE tokenizer.json the engine can reproduce exactly")
+            raise UnsupportedError(f"{path}: not a supported BPE tokenizer.json the engine can reproduce exactly")
         return cls(handle, lib)
 
     def __del__(self) -> None:

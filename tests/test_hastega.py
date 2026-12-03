@@ -101,6 +101,44 @@ def test_read_parquet_falls_back_for_other_shapes(tmp_path):
     assert hastega.read_parquet(path).equals(table)
 
 
+def test_encode_metaspace_byte_fallback_matches_huggingface(tmp_path):
+    byte_tokens = [f"<0x{b:02X}>" for b in range(256)]
+    tok = HFTokenizer(models.BPE(unk_token="<unk>", byte_fallback=True, fuse_unk=True))
+    tok.normalizer = normalizers.Replace(" ", "▁")
+    tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    tok.decoder = decoders.Sequence([decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()])
+    trainer = trainers.BpeTrainer(
+        vocab_size=600,
+        special_tokens=["<pad>", "<eos>", "<bos>", "<unk>"],
+        initial_alphabet=["▁", "\n", "\t", "a", "b", "c", "e", "o", "r", "t"],
+        show_progress=False,
+    )
+    tok.train_from_iterator(TEXTS[:3] * 10, trainer)
+    raw = json.loads(tok.to_str())
+    vocab = raw["model"]["vocab"]
+    for bt in byte_tokens:
+        if bt not in vocab:
+            vocab[bt] = len(vocab)
+    path = tmp_path / "gemma_like_tokenizer.json"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    ours = hastega.Tokenizer.from_file(path)
+    ref = HFTokenizer.from_file(str(path))
+    eos_id = ours.token_to_id("<eos>")
+    probes = TEXTS + [
+        "hello <eos> world",
+        "hello▁ world▁test",
+        "<div> </div> > </foo>",
+        "a\x00b\x07c\r\nd",
+        "   " + " " * 70 + "end\n\n\n\n",
+        "\U0001f525\U0001f389 unseen \u2603 \u0905\u092d\u093f",
+    ]
+    got = hastega.encode(pa.array(probes), ours, eos_id=eos_id).combine_chunks().to_pylist()
+    want = [e.ids + [eos_id] for e in ref.encode_batch(probes, add_special_tokens=False)]
+    assert got == want
+    assert ours.vocab_size == ref.get_vocab_size()
+
+
 def test_unsupported_tokenizer_is_refused(tmp_path):
     tok = HFTokenizer(models.BPE())
     tok.normalizer = normalizers.Replace(" ", "▁")

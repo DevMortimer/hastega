@@ -22,7 +22,7 @@ The first import compiles =hastega.cpp= with your system C++ compiler (a few sec
 * What it does
 
 1. *Parquet decode.* One pass over a Snappy or uncompressed string column, split across threads, writing straight into Arrow string buffers (plain and dictionary pages). Other files fall back to PyArrow.
-2. *Tokenize.* Reads =tokenizer.json= itself, then runs byte-level BPE across threads with an AVX2 fast path for ASCII and a per-thread word cache. Output ids match Hugging Face =tokenizers= exactly.
+2. *Tokenize.* Reads =tokenizer.json= itself, then runs byte-level BPE or Gemma 4 metaspace BPE (=Replace(" ", "▁")= with =<0xXX>= byte fallback) across threads with an AVX2 fast path for ASCII and a per-thread word cache. Output ids match Hugging Face =tokenizers= exactly.
 3. *Pack.* Best-fit-decreasing packing with an O(1) two-level bitset to find the tightest sequence that still fits. Output is =input_ids= and =seq_lengths= (the length of each document inside a sequence).
 4. *Write.* Arrow buffers are handed to PyArrow without copying, then written as an Arrow IPC stream.
 
@@ -42,7 +42,7 @@ hastega.bake("docs.parquet", "tokenizer.json", "packed.arrow", seq_length=2048)
 
 hastega only runs what it can reproduce exactly, and raises =hastega.UnsupportedError= otherwise so you can fall back to your usual tokenizer.
 
-- Tokenizer must be byte-level BPE with the Qwen, Mistral (Tekken) or o200k split pattern, no normalizer or NFC only, no byte fallback or dropout. Unigram models and BPE models with other normalizers (for example the Gemma family) are refused at load time.
+- Tokenizer must be either (a) byte-level BPE with the Qwen, Mistral (Tekken) or o200k split pattern, no normalizer or NFC only, no byte fallback or dropout; or (b) metaspace BPE with a =Replace(" ", "▁")= normalizer, =Split(" ", MergedWithPrevious)= or null pre-tokenizer, no dropout, and complete =<0x00>..<0xFF>= byte fallback (such as Gemma 4). Unigram models and BPE models with other normalizers or missing byte fallback are refused at load time.
 - When the tokenizer normalizes to NFC, input text must already be NFC.
 - Null and empty rows are dropped, so the output can have fewer documents than the input has rows.
 - Windows is not supported.
@@ -59,6 +59,7 @@ Reference run: 100,000 FineWeb-Edu rows (about 100M tokens) on 16 pinned AMD EPY
 | Mistral-Small-4 | rows/s | 2,647 | 121,065 | 45.7x |
 | Inkling-2-Small | rows/s | 2,741 | 116,959 | 42.7x |
 | Nemotron-3.5-Lightning | rows/s | 3,032 | 129,199 | 42.6x |
+| Gemma-4-26B-A4B | rows/s | 1,080 | 40,064 | 37.1x |
 
 Tokenization rows measure the tokenize step alone; rows/s rows include load, tokenize, pack and write.
 
