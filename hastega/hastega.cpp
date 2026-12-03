@@ -618,7 +618,7 @@ int hastega_parquet_decode_string_chunks(
 } // extern "C"
 
 // ============================================================================
-// Component 3: Multi-Chunk MADV_HUGEPAGE Parallel Exact BFD Packer
+// Component 3: Multi-Chunk Parallel Exact BFD Packer
 // ============================================================================
 
 namespace {
@@ -1456,7 +1456,7 @@ inline const uint8_t* next_pretok_end(const uint8_t* pos, const uint8_t* end, in
     return pos + len0;
 }
 
-// L2-resident dual-tier thread-local word cache (256 KB small + 128 KB medium = 384 KB < 512 KB L2!)
+// Dual-tier thread-local word cache: 512 KiB small tier + 256 KiB medium tier = 768 KiB per thread
 struct SmallSlot {
     uint64_t w;      // raw 1..8 bytes (zero-padded)
     uint64_t packed; // bits 0..23: t0, bits 24..47: t1, bits 48..51: ntoks (1..2), bits 52..55: blen (2..8)
