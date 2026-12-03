@@ -49,12 +49,18 @@ hastega only runs what it can reproduce exactly, and raises =hastega.Unsupported
 
 * Benchmarks
 
-Reference run: 100,000 FineWeb-Edu rows (about 104M tokens) on 16 pinned x86 CPUs, whole pipeline from Parquet file to packed Arrow, against the stock =datasets= plus =tokenizers= pipeline, 3 repeats, every output checked bit for bit against the stock one.
+Reference run: 100,000 FineWeb-Edu rows (about 100M tokens) on 16 pinned AMD EPYC 7R13 CPUs (Hugging Face Jobs =cpu-xl=), the whole pipeline from Parquet file to packed Arrow against the stock =datasets= plus =tokenizers= pipeline. Three interleaved repeats per side after a warm-up, with every output checked against the stock one (inputs, batch digests, cold launches).
 
-| Tokenizer | Stock | hastega | Gain |
-|-----------+-------+---------+------|
-| Qwen3-4B (tokens per second) | 2.87M | 142.6M | 49.7x |
-| Nemotron 3.5 (rows per second) | 3,097 | 154,560 | 49.9x |
+| Tokenizer | Unit | Stock | hastega | Gain |
+|-----------+------+-------+---------+------|
+| Qwen3-4B | tokens/s | 1.51M | 149.5M | 99.3x |
+| Muse-Glimmer-30B | rows/s | 1,528 | 120,337 | 78.8x |
+| GPT-OSS-20B | rows/s | 2,850 | 133,690 | 46.9x |
+| Mistral-Small-4 | rows/s | 2,647 | 121,065 | 45.7x |
+| Inkling-2-Small | rows/s | 2,741 | 116,959 | 42.7x |
+| Nemotron-3.5-Lightning | rows/s | 3,032 | 129,199 | 42.6x |
+
+Tokenization rows measure the tokenize step alone; rows/s rows include load, tokenize, pack and write.
 
 Quick check on a laptop (Apple M5, same file, Qwen3 tokenizer, =hastega bake=): load 0.7 s, encode 3.1 s (33M tokens per second), pack 0.25 s, write 0.5 s.
 
