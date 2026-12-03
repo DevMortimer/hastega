@@ -1,0 +1,354 @@
+{
+ "receipt": "hastega_7family_simd_v3",
+ "what": "SIMD pre-tokenizer scans, three-tier word cache and merge-table prefetch in the native prep engine, against the previous engine build, on seven tokenizer families",
+ "old_source_sha256": "e1e3505ccc8ac3f752cf4d86376b86d838169d69adfc59f7b645fe6e25d65b48",
+ "new_source_sha256": "472c06e21c0643ce82ae4550b5cb42145cd1e33315adfebf6062ca5ad3865d2c",
+ "new_source_lines": 2470,
+ "tables": {
+  "x86_avx2_portable_library": {
+   "host": "AMD Ryzen 5 5600G, Linux x86_64",
+   "threads": 12,
+   "corpus": "20,000 FineWeb-Edu rows (57,183,121-byte Parquet file)",
+   "harness": "old and new portable library loaded side by side in one process and run through the engine's own Python layer",
+   "build": "portable library, AVX2, no -march=native",
+   "repeats": 5,
+   "statistic": "median of 5 interleaved runs per side",
+   "families": {
+    "qwen3": {
+     "label": "Qwen3-4B-Instruct-2507",
+     "tokens": 20642731,
+     "old_ms": 138.5,
+     "new_ms": 115.0,
+     "old_mtok_s": 149.09,
+     "new_mtok_s": 179.46,
+     "gain_pct": 20.37,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0
+    },
+    "muse": {
+     "label": "Muse-Glimmer-30B",
+     "tokens": 20043172,
+     "old_ms": 112.3,
+     "new_ms": 90.9,
+     "old_mtok_s": 178.41,
+     "new_mtok_s": 220.49,
+     "gain_pct": 23.59,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0
+    },
+    "gptoss": {
+     "label": "gpt-oss-20b",
+     "tokens": 19983772,
+     "old_ms": 114.5,
+     "new_ms": 91.7,
+     "old_mtok_s": 174.55,
+     "new_mtok_s": 217.84,
+     "gain_pct": 24.8,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0
+    },
+    "mistral4": {
+     "label": "Mistral-Small-4-119B-2603",
+     "tokens": 20770745,
+     "old_ms": 112.3,
+     "new_ms": 89.7,
+     "old_mtok_s": 184.97,
+     "new_mtok_s": 231.47,
+     "gain_pct": 25.14,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0
+    },
+    "inkling2": {
+     "label": "Inkling-2-Small",
+     "tokens": 21931517,
+     "old_ms": 143.3,
+     "new_ms": 113.4,
+     "old_mtok_s": 153.01,
+     "new_mtok_s": 193.42,
+     "gain_pct": 26.41,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0
+    },
+    "nemotron": {
+     "label": "Nemotron-3.5-Lightning-30B-A3B",
+     "tokens": 20770746,
+     "old_ms": 108.8,
+     "new_ms": 90.2,
+     "old_mtok_s": 190.98,
+     "new_mtok_s": 230.26,
+     "gain_pct": 20.57,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0
+    },
+    "gemma4": {
+     "label": "gemma-4-26B-A4B-it",
+     "tokens": 20553037,
+     "old_ms": 211.2,
+     "new_ms": 176.5,
+     "old_mtok_s": 97.32,
+     "new_mtok_s": 116.46,
+     "gain_pct": 19.67,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0
+    }
+   },
+   "geomean_speedup": 1.2291,
+   "geomean_gain_pct": 22.91,
+   "min_new_mtok_s": 116.46,
+   "max_new_mtok_s": 231.47,
+   "rows_checked_bit_exact": 140000,
+   "hf_tokenizers_rows_checked": 3500,
+   "hf_tokenizers_row_diffs": 0
+  },
+  "x86_avx2_package_build": {
+   "host": "AMD Ryzen 5 5600G, Linux x86_64",
+   "threads": 12,
+   "corpus": "20,000 FineWeb-Edu rows (57,183,121-byte Parquet file)",
+   "harness": "hastega package at the previous and the new source, one process",
+   "build": "compiled on the host with -march=native",
+   "repeats": 5,
+   "statistic": "median of 5 interleaved runs per side",
+   "families": {
+    "qwen3": {
+     "label": "Qwen3-4B-Instruct-2507",
+     "tokens": 20642731,
+     "old_ms": 136.5,
+     "new_ms": 111.2,
+     "gain_pct": 22.81,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 151.21,
+     "new_mtok_s": 185.7
+    },
+    "muse": {
+     "label": "Muse-Glimmer-30B",
+     "tokens": 20043172,
+     "old_ms": 117.7,
+     "new_ms": 96.9,
+     "gain_pct": 21.55,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 170.25,
+     "new_mtok_s": 206.94
+    },
+    "gptoss": {
+     "label": "gpt-oss-20b",
+     "tokens": 19983772,
+     "old_ms": 122.1,
+     "new_ms": 96.3,
+     "gain_pct": 26.85,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 163.65,
+     "new_mtok_s": 207.59
+    },
+    "mistral4": {
+     "label": "Mistral-Small-4-119B-2603",
+     "tokens": 20770745,
+     "old_ms": 117.8,
+     "new_ms": 97.2,
+     "gain_pct": 21.17,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 176.35,
+     "new_mtok_s": 213.68
+    },
+    "inkling2": {
+     "label": "Inkling-2-Small",
+     "tokens": 21931517,
+     "old_ms": 140.3,
+     "new_ms": 112.7,
+     "gain_pct": 24.5,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 156.27,
+     "new_mtok_s": 194.55
+    },
+    "nemotron": {
+     "label": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+     "tokens": 20770746,
+     "old_ms": 124.4,
+     "new_ms": 94.4,
+     "gain_pct": 31.8,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 166.91,
+     "new_mtok_s": 219.99
+    },
+    "gemma4": {
+     "label": "gemma-4-26B-A4B-it",
+     "tokens": 20553037,
+     "old_ms": 207.5,
+     "new_ms": 167.9,
+     "gain_pct": 23.55,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 99.07,
+     "new_mtok_s": 122.4
+    }
+   },
+   "geomean_speedup": 1.2456,
+   "geomean_gain_pct": 24.56,
+   "min_new_mtok_s": 122.4,
+   "max_new_mtok_s": 219.99,
+   "rows_checked_bit_exact": 140000,
+   "hf_tokenizers_rows_checked": 3500,
+   "hf_tokenizers_row_diffs": 0
+  },
+  "apple_m5_neon_package_build": {
+   "host": "Apple M5",
+   "threads": 10,
+   "corpus": "20,000 FineWeb-Edu rows (57,183,121-byte Parquet file)",
+   "harness": "hastega package at the previous and the new source, one process",
+   "build": "compiled on the host with -march=native, NEON",
+   "repeats": 5,
+   "statistic": "median of 5 interleaved runs per side",
+   "families": {
+    "qwen3": {
+     "label": "Qwen3-4B-Instruct-2507",
+     "tokens": 20642731,
+     "old_ms": 114.1,
+     "new_ms": 94.9,
+     "gain_pct": 20.25,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 180.98,
+     "new_mtok_s": 217.63
+    },
+    "muse": {
+     "label": "Muse-Glimmer-30B",
+     "tokens": 20043172,
+     "old_ms": 96.7,
+     "new_ms": 80.9,
+     "gain_pct": 19.57,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 207.26,
+     "new_mtok_s": 247.82
+    },
+    "gptoss": {
+     "label": "gpt-oss-20b",
+     "tokens": 19983772,
+     "old_ms": 96.0,
+     "new_ms": 76.4,
+     "gain_pct": 25.68,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 208.1,
+     "new_mtok_s": 261.53
+    },
+    "mistral4": {
+     "label": "Mistral-Small-4-119B-2603",
+     "tokens": 20770745,
+     "old_ms": 100.2,
+     "new_ms": 77.1,
+     "gain_pct": 29.99,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 207.32,
+     "new_mtok_s": 269.49
+    },
+    "inkling2": {
+     "label": "Inkling-2-Small",
+     "tokens": 21931517,
+     "old_ms": 147.5,
+     "new_ms": 120.1,
+     "gain_pct": 22.79,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 148.67,
+     "new_mtok_s": 182.55
+    },
+    "nemotron": {
+     "label": "NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16",
+     "tokens": 20770746,
+     "old_ms": 106.6,
+     "new_ms": 82.3,
+     "gain_pct": 29.5,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 194.87,
+     "new_mtok_s": 252.36
+    },
+    "gemma4": {
+     "label": "gemma-4-26B-A4B-it",
+     "tokens": 20553037,
+     "old_ms": 173.1,
+     "new_ms": 167.6,
+     "gain_pct": 3.28,
+     "ids_identical_old_vs_new_20000_rows": true,
+     "hf_500_row_diffs": 0,
+     "old_mtok_s": 118.75,
+     "new_mtok_s": 122.65
+    }
+   },
+   "geomean_speedup": 1.2127,
+   "geomean_gain_pct": 21.27,
+   "min_new_mtok_s": 122.65,
+   "max_new_mtok_s": 269.49,
+   "rows_checked_bit_exact": 140000,
+   "hf_tokenizers_rows_checked": 3500,
+   "hf_tokenizers_row_diffs": 0
+  }
+ },
+ "portable_library": {
+  "file": "hastega_receipts/v3/halo_native_prep_linux_x86_64.so",
+  "size_bytes": 381224,
+  "sha256": "b13210ca752f37ae8130dc10a508052304d0918b6fb1327e7dc800ee5ca69c6d",
+  "max_glibc_symbol_version": "GLIBC_2.34",
+  "glibc_symbol_versions": [
+   "2.2.5",
+   "2.3",
+   "2.3.4",
+   "2.4",
+   "2.14",
+   "2.16",
+   "2.32",
+   "2.33",
+   "2.34"
+  ],
+  "needed_libraries": [
+   "libc.so.6",
+   "ld-linux-x86-64.so.2"
+  ],
+  "rpath_or_runpath_entries": 0,
+  "avx512_instructions": 0,
+  "stripped": true,
+  "static_libstdcxx_and_libgcc": true,
+  "size_cap_bytes": 1000000,
+  "compiler": "g++ (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0 on Ubuntu 22.04",
+  "build_command": "g++ -O3 -std=c++17 -shared -fPIC -pthread -mavx2 -mfma -mbmi2 -static-libstdc++ -static-libgcc -s native_engine.cpp -o halo_native_prep_linux_x86_64.so",
+  "manifest_file": "hastega_receipts/v3/NATIVE_BUILD_MANIFEST.json",
+  "manifest_sha256": "8289f79a1c58a8feb28aa2e7bb52c8a671a98dda13814d9bcb9800ebb9cd5031",
+  "source_file": "hastega_receipts/v3/native_engine_v3.cpp",
+  "whitespace_compaction": {
+   "uncompacted_source_sha256": "b9ef909b749aba9a10e0bf30efb9ccf7db5174be5238f5ac7babde310c585613",
+   "uncompacted_source_lines": 2667,
+   "library_built_from_uncompacted_source_sha256": "b13210ca752f37ae8130dc10a508052304d0918b6fb1327e7dc800ee5ca69c6d",
+   "byte_identical": true
+  },
+  "cold_load_ms": 0.887,
+  "disk_writes_on_load": 0,
+  "gxx_needed": false
+ },
+ "tests": {
+  "engine_pytest_passed": 12,
+  "engine_pytest_failed": 0,
+  "conditions": "read-only source tree and cache home, empty temp directory, no g++ on PATH, no GPU"
+ },
+ "submission_gate": {
+  "mode": "post-cloud",
+  "branch": "opt-hf-qwen3-full100-pilot",
+  "branches_checked": 1,
+  "branches_passed": 1,
+  "errors": 0,
+  "warnings": 0,
+  "halo_added_lines_cap": 4000,
+  "halo_added_lines": 3996,
+  "other_stacked_branches": "not updated: their halo/ diff would be 4049 added lines, over the 4000 cap"
+ },
+ "spend_usd": {
+  "hf_jobs": 0.0,
+  "modal": 0.0
+ }
+}

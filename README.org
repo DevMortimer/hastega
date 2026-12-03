@@ -17,12 +17,14 @@ hastega bake docs.parquet tokenizer.json packed.arrow --seq-length 2048 --eos-to
 python -c "import pyarrow as pa; print(pa.ipc.open_stream('packed.arrow').read_all().schema)"
 #+END_SRC
 
-The first import compiles =hastega.cpp= with your system C++ compiler (a few seconds) and caches the result. Needs Python 3.10+, =numpy=, =pyarrow=, and =g++= or =clang++= on Linux or macOS.
+Wheels for Linux x86_64 (=manylinux_2_34=, AVX2) and macOS arm64 (=macosx_11_0_arm64=) bundle the prebuilt engine: no compiler, and it loads in under a millisecond on any Python 3.10+. Elsewhere, or from source, the first import compiles =hastega.cpp= with your system C++ compiler (a few seconds) and caches the result; that needs =g++= or =clang++=. Set =HASTEGA_FORCE_JIT=1= to skip the bundled library and compile anyway. A Linux x86_64 CPU without AVX2, FMA and BMI2 also falls back to compiling.
+
+Build the wheels into =dist/= with =scripts/build_wheels.sh= (the macOS one compiles locally; pass =--linux-so= for the Linux one, see the script header for the build command).
 
 * What it does
 
 1. *Parquet decode.* One pass over a Snappy or uncompressed string column, split across threads, writing straight into Arrow string buffers (plain and dictionary pages). Other files fall back to PyArrow.
-2. *Tokenize.* Reads =tokenizer.json= itself, then runs byte-level BPE or Gemma 4 metaspace BPE (=Replace(" ", "▁")= with =<0xXX>= byte fallback) across threads with an AVX2 fast path for ASCII and a per-thread word cache. Output ids match Hugging Face =tokenizers= exactly.
+2. *Tokenize.* Reads =tokenizer.json= itself, then runs byte-level BPE or Gemma 4 metaspace BPE (=Replace(" ", "▁")= with =<0xXX>= byte fallback) across threads with AVX2 and NEON fast paths for ASCII and a 3-tier per-thread word cache. Output ids match Hugging Face =tokenizers= exactly.
 3. *Pack.* Best-fit-decreasing packing with an O(1) two-level bitset to find the tightest sequence that still fits. Output is =input_ids= and =seq_lengths= (the length of each document inside a sequence).
 4. *Write.* Arrow buffers are handed to PyArrow without copying, then written as an Arrow IPC stream.
 
@@ -65,7 +67,7 @@ Tokenization rows measure the tokenize step alone; rows/s rows include load, tok
 
 Quick check on a laptop (Apple M5, same file, Qwen3 tokenizer, =hastega bake=): load 0.7 s, encode 3.1 s (33M tokens per second), pack 0.25 s, write 0.5 s.
 
-The SIMD pre-tokenizer scans and 3-tier word cache lookup raise tokenize-only throughput on that laptop (10 threads, 20,000 FineWeb-Edu rows, about 20M tokens, median of 5 interleaved runs, ids identical to the previous build on all seven tokenizers and to =tokenizers= on 500 rows each): Qwen3 140M to 162M tokens per second, Mistral-Small-4 159M to 220M, GPT-OSS 172M to 209M, Gemma 4 91M to 94M, geometric mean +18%.
+The SIMD pre-tokenizer scans and 3-tier word cache lookup raise tokenize-only throughput on that laptop (10 threads, 20,000 FineWeb-Edu rows, about 20M tokens, median of 5 interleaved runs, ids identical to the previous build on all seven tokenizers and to =tokenizers= on 500 rows each): Qwen3 140M to 162M tokens per second, Mistral-Small-4 159M to 220M, GPT-OSS 172M to 209M, Gemma 4 91M to 94M, geometric mean +18%. The seven-family summary is in =benchmarks/hastega_v3_7family_receipt.json=.
 
 * Tests
 

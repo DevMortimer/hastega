@@ -19,7 +19,10 @@ import numpy as np
 
 from ._unicode import TABLE_B64
 
-SOURCE = Path(__file__).with_name("hastega.cpp")
+PACKAGE_DIR = Path(__file__).parent
+SOURCE = PACKAGE_DIR / "hastega.cpp"
+# Wheels bundle one prebuilt library per platform; this table is the only place that names them.
+BUNDLED = {("Linux", "x86_64"): "hastega_linux_x86_64.so", ("Darwin", "arm64"): "hastega_darwin_arm64.dylib"}
 
 
 class UnsupportedError(ValueError):
@@ -205,22 +208,52 @@ def _compile(cxx: str, out: Path) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _cpu_has_avx2() -> bool:
+    """The bundled x86_64 library is built with AVX2, FMA and BMI2; an older CPU would die on an illegal instruction."""
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return {"avx2", "fma", "bmi2"} <= set(line.split(":", 1)[1].split())
+    except OSError:
+        pass
+    return False
+
+
+def bundled_library() -> Path | None:
+    """The prebuilt library shipped in a wheel for this platform, or None to compile from source."""
+    if os.environ.get("HASTEGA_FORCE_JIT") == "1":
+        return None
+    system, machine = platform.system(), platform.machine()
+    name = BUNDLED.get((system, machine))
+    path = PACKAGE_DIR / name if name else None
+    if path is None or not path.is_file():
+        return None
+    if machine == "x86_64" and not _cpu_has_avx2():
+        return None
+    return path
+
+
+def _compiled_library() -> Path:
+    cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
+    if not cxx:
+        raise RuntimeError("no C++ compiler found; install g++ or clang++, or set CXX")
+    key = hashlib.sha256(SOURCE.read_bytes() + platform.machine().encode() + cxx.encode()).hexdigest()[:16]
+    so_path = _cache_dir() / f"hastega_{key}.so"
+    if not so_path.is_file():
+        _compile(cxx, so_path)
+    return so_path
+
+
 def load() -> ctypes.CDLL:
-    """Compile the engine once (cached by source, machine and compiler) and load it."""
+    """Load the bundled library, else compile the engine once (cached by source, machine and compiler)."""
     global _lib, _keepalive
     with _lock:
         if _lib is not None:
             return _lib
         if platform.system() not in ("Linux", "Darwin"):
             raise UnsupportedError(f"hastega supports Linux and macOS, not {platform.system()}")
-        cxx = os.environ.get("CXX") or shutil.which("g++") or shutil.which("clang++") or shutil.which("c++")
-        if not cxx:
-            raise RuntimeError("no C++ compiler found; install g++ or clang++, or set CXX")
-        key = hashlib.sha256(SOURCE.read_bytes() + platform.machine().encode() + cxx.encode()).hexdigest()[:16]
-        so_path = _cache_dir() / f"hastega_{key}.so"
-        if not so_path.is_file():
-            _compile(cxx, so_path)
-        lib = ctypes.CDLL(str(so_path))
+        lib = ctypes.CDLL(str(bundled_library() or _compiled_library()))
         _configure(lib)
         raw = zlib.decompress(base64.b64decode(TABLE_B64))
         n_s1, n_s2 = struct.unpack_from("<II", raw, 0)

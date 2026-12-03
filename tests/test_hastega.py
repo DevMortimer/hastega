@@ -8,6 +8,7 @@ import pytest
 from tokenizers import Regex, Tokenizer as HFTokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 
 import hastega
+from hastega import _native
 from hastega.cli import main
 
 QWEN_REGEX = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
@@ -170,3 +171,29 @@ def test_cli_bake_writes_a_packed_stream(tokenizer_path, tmp_path, capsys):
 def test_console_script_module_runs(tokenizer_path):
     done = subprocess.run([sys.executable, "-m", "hastega.cli", "--version"], capture_output=True, text=True, timeout=60)
     assert done.stdout.startswith("hastega ")
+
+
+def test_bundled_library_is_preferred_and_force_jit_skips_it(tmp_path, monkeypatch):
+    name = _native.BUNDLED.get((_native.platform.system(), _native.platform.machine()))
+    if name is None:
+        pytest.skip("no bundled library for this platform")
+    monkeypatch.setattr(_native, "PACKAGE_DIR", tmp_path)
+    monkeypatch.delenv("HASTEGA_FORCE_JIT", raising=False)
+    assert _native.bundled_library() is None
+    (tmp_path / name).write_bytes(b"")
+    monkeypatch.setattr(_native, "_cpu_has_avx2", lambda: True)
+    assert _native.bundled_library() == tmp_path / name
+    monkeypatch.setenv("HASTEGA_FORCE_JIT", "1")
+    assert _native.bundled_library() is None
+
+
+def test_bundled_x86_library_needs_avx2(tmp_path, monkeypatch):
+    monkeypatch.setattr(_native, "PACKAGE_DIR", tmp_path)
+    monkeypatch.setattr(_native.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(_native.platform, "machine", lambda: "x86_64")
+    monkeypatch.delenv("HASTEGA_FORCE_JIT", raising=False)
+    (tmp_path / "hastega_linux_x86_64.so").write_bytes(b"")
+    monkeypatch.setattr(_native, "_cpu_has_avx2", lambda: False)
+    assert _native.bundled_library() is None
+    monkeypatch.setattr(_native, "_cpu_has_avx2", lambda: True)
+    assert _native.bundled_library() is not None
