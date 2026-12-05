@@ -160,7 +160,11 @@ def encode(
         for r, a, b in windows.tolist():
             if r != row:
                 row, raw = r, texts[r].as_buffer().to_pybytes()
-            if not unicodedata.is_normalized("NFC", raw[a:b].decode("utf-8")):
+            try:
+                nfc = unicodedata.is_normalized("NFC", raw[a:b].decode("utf-8"))
+            except UnicodeDecodeError as exc:
+                raise UnsupportedError("the tokenizer normalizes to NFC and the input is not valid UTF-8") from exc
+            if not nfc:
                 raise UnsupportedError("the tokenizer normalizes to NFC and the input is not NFC")
     out = []
     for k in range(res.num_chunks):

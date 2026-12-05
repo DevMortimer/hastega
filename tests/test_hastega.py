@@ -2,6 +2,7 @@ import json
 import subprocess
 import sys
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -176,6 +177,15 @@ def test_non_nfc_text_deep_in_a_long_row_is_refused(tokenizer_path):
     rows = ["plain ascii words " * 400 + "cafe\u0301 " + "more words " * 400, "tail"]
     with pytest.raises(hastega.UnsupportedError):
         hastega.encode(pa.array(rows), ours)
+
+
+def test_malformed_utf8_beside_an_nfc_unsafe_character_is_refused(tokenizer_path):
+    ours = hastega.Tokenizer.from_file(tokenizer_path)
+    raw = b"plain words " * 20 + b"cafe\xcc\x81\xff\xfe broken"
+    offsets = pa.py_buffer(np.array([0, len(raw)], dtype=np.int32).tobytes())
+    bad = pa.Array.from_buffers(pa.string(), 1, [None, offsets, pa.py_buffer(raw)])
+    with pytest.raises(hastega.UnsupportedError):
+        hastega.encode(bad, ours)
 
 
 def test_shards_hold_the_same_rows_in_order(tokenizer_path, tmp_path):
