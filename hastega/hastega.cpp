@@ -52,6 +52,19 @@ void* alloc_huge(size_t nbytes, int* is_mmap) {
     *is_mmap = 0; return std::malloc(sz);
 }
 // Component 1: Zero-dependency Snappy + 1-Pass L2-Hot Chunked Parquet Decoder
+// Snappy tag byte -> op length, bytes the op spans, and the masks that read a copy's offset from the bytes after the tag.
+struct SnapTag { uint32_t offmask; uint16_t himask; uint8_t len; uint8_t cons; };
+struct SnapTags {
+    SnapTag t[256];
+    constexpr SnapTags() : t{} {
+        for (unsigned g = 0; g < 256; ++g) {
+            const unsigned k = g & 3;
+            t[g] = {k == 0 ? 0u : (k == 1 ? 0xFFu : (k == 2 ? 0xFFFFu : 0xFFFFFFFFu)), static_cast<uint16_t>(k == 1 ? 0x700 : 0),
+                    static_cast<uint8_t>(k == 1 ? ((g >> 2) & 7) + 4 : (g >> 2) + 1), static_cast<uint8_t>(k == 0 ? 1 : (k == 1 ? 2 : (k == 2 ? 3 : 5)))};
+        }
+    }
+};
+constexpr SnapTags kSnapTags{};
 bool snappy_uncompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t expected_len) {
     const uint8_t* p = src; const uint8_t* end = src + src_len;
     size_t uncomp_len = 0; uint32_t shift = 0;
@@ -61,35 +74,42 @@ bool snappy_uncompress(const uint8_t* src, size_t src_len, uint8_t* dst, size_t 
     }
     if (uncomp_len != expected_len) return false; uint8_t* out = dst;
     uint8_t* out_end = dst + expected_len;
-    // Fast loop: 16-byte chunk copies overrun a literal or match by up to 15 bytes, so it runs only with 80 bytes of
-    // output and 72 of input left (an op moves at most 64); the checked loop below finishes the tail.
+    // Fast loop: one table-driven op per tag, literals and copies through the same unconditional 16-byte copy. An op
+    // moves at most 64 bytes and a 16-byte chunk overruns by up to 15, so it runs only with 80 bytes of output and 72
+    // of input left; the checked loop below finishes the tail. Offsets below 16 and long literals take the slow branch.
     while (end - p >= 72 && out_end - out >= 80) {
         const uint8_t tag = *p;
-        if ((tag & 3) == 0) {
-            size_t len = (tag >> 2) + 1;
-            ++p;
-            if (len <= 60) {
-                for (size_t i = 0; i < len; i += 16) std::memcpy(out + i, p + i, 16);
+        const SnapTag e = kSnapTags.t[tag];
+        const bool is_copy = (tag & 3) != 0;
+        size_t len = e.len;
+        const size_t off = (rd_le32(p + 1) & e.offmask) | ((static_cast<uint32_t>(tag) << 3) & e.himask);
+        if (__builtin_expect(is_copy ? (off < 16 || off > static_cast<size_t>(out - dst)) : len > 60, 0)) {
+            if (is_copy) {
+                if (off == 0 || off > static_cast<size_t>(out - dst)) return false;
+                const uint8_t* from = out - off;
+                p += e.cons;
+                if (off >= 8) for (size_t i = 0; i < len; i += 8) std::memcpy(out + i, from + i, 8);
+                else for (size_t i = 0; i < len; ++i) out[i] = from[i];
             } else {
                 const size_t extra = len - 60;
+                ++p;
                 len = (rd_le32(p) & (0xFFFFFFFFu >> (32 - 8 * extra))) + static_cast<size_t>(1);
                 p += extra;
                 if (len > static_cast<size_t>(end - p) || len > static_cast<size_t>(out_end - out)) return false;
                 std::memcpy(out, p, len);
+                p += len;
             }
-            p += len; out += len;
-        } else {
-            size_t len, off;
-            if ((tag & 3) == 1) { len = ((tag >> 2) & 7) + 4; off = (static_cast<size_t>(tag & 0xE0) << 3) | p[1]; p += 2; }
-            else if ((tag & 3) == 2) { len = (tag >> 2) + 1; off = rd_le16(p + 1); p += 3; }
-            else { len = (tag >> 2) + 1; off = rd_le32(p + 1); p += 5; }
-            if (off == 0 || off > static_cast<size_t>(out - dst)) return false;
-            const uint8_t* src = out - off;
-            if (off >= 16) for (size_t i = 0; i < len; i += 16) std::memcpy(out + i, src + i, 16);
-            else if (off >= 8) for (size_t i = 0; i < len; i += 8) std::memcpy(out + i, src + i, 8);
-            else for (size_t i = 0; i < len; ++i) out[i] = src[i];
             out += len;
+            continue;
         }
+        const uint8_t* src = is_copy ? out - off : p + 1;
+        p += is_copy ? e.cons : 1 + len;
+        std::memcpy(out, src, 16);
+        if (len > 16) {
+            std::memcpy(out + 16, src + 16, 16);
+            for (size_t i = 32; i < len; i += 16) std::memcpy(out + i, src + i, 16);
+        }
+        out += len;
     }
     while (p < end) {
         uint8_t tag = *p++; uint32_t kind = tag & 3;
