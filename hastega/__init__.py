@@ -273,13 +273,16 @@ def bake(
     With ``shards`` above 1, ``out`` is a directory that receives that many streams written in parallel (see ``write_shards``).
     """
     t0 = time.perf_counter()
-    tokenizer = Tokenizer.from_file(tokenizer_json, threads)
+    # Loading the tokenizer is mostly one core of parsing; it hides behind the parallel Parquet decode.
+    with ThreadPoolExecutor(1) as loader:
+        loading = loader.submit(Tokenizer.from_file, tokenizer_json, threads)
+        table = read_parquet(parquet, columns=[column], threads=max(1, n.thread_count(threads) - 1))
+        tokenizer = loading.result()
     eos_id = None
     if eos_token is not None:
         eos_id = tokenizer.token_to_id(eos_token)
         if eos_id is None:
             raise ValueError(f"{eos_token!r} is not in the tokenizer vocabulary")
-    table = read_parquet(parquet, columns=[column], threads=threads)
     t1 = time.perf_counter()
     ids = encode(table.column(column), tokenizer, eos_id=eos_id, max_length=max_length, threads=threads)
     t2 = time.perf_counter()

@@ -2434,11 +2434,15 @@ int hastega_bpe_encode_arrow_chunked(
     int64_t global_r = 0, off_elems = 0;
     std::vector<int64_t> off_bases;
     off_bases.reserve(256);
-    constexpr int64_t BLOCK_ROWS = 512;
+    // The last rows go out in small blocks: a 512-row block is ~17 ms of work, so threads idle for up to that long at the end.
+    constexpr int64_t BLOCK_ROWS = 512, TAIL_BLOCK_ROWS = 32;
+    int64_t total_rows_in = 0;
+    for (int32_t ci = 0; ci < num_chunks; ++ci) total_rows_in += chunks[ci].num_rows;
+    const int64_t tail_rows = static_cast<int64_t>(std::max(1, num_threads)) * BLOCK_ROWS;
     for (int32_t ci = 0; ci < num_chunks; ++ci) {
         int64_t nr = chunks[ci].num_rows;
-        for (int64_t s = 0; s < nr; s += BLOCK_ROWS) {
-            int64_t e = std::min(s + BLOCK_ROWS, nr);
+        for (int64_t s = 0, e; s < nr; s = e) {
+            e = std::min(s + (total_rows_in - (global_r + s) <= tail_rows ? TAIL_BLOCK_ROWS : BLOCK_ROWS), nr);
             off_bases.push_back(off_elems);
             off_elems += (e - s) + 1;
             blocks.push_back({ci, s, e, global_r + s});
