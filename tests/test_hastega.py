@@ -133,6 +133,9 @@ def test_encode_metaspace_byte_fallback_matches_huggingface(tmp_path):
         "a\x00b\x07c\r\nd",
         "   " + " " * 70 + "end\n\n\n\n",
         "\U0001f525\U0001f389 unseen \u2603 \u0905\u092d\u093f",
+        "alpha,beta;gamma.(delta)[x]{y}<z> a1b22c333 t-r,o.r;e",
+        "caf\u00e9,na\u00efve;\u03b1,\u03b2.\u65e5\u672c,\u8a9e a,\u00e9,b",
+        "a,b;" * 4000,
     ]
     got = hastega.encode(pa.array(probes), ours, eos_id=eos_id).combine_chunks().to_pylist()
     want = [e.ids + [eos_id] for e in ref.encode_batch(probes, add_special_tokens=False)]

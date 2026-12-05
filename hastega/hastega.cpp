@@ -949,6 +949,7 @@ struct BpeEngine {
     uint32_t byte_token_id[256];
     uint32_t ascii_char_id[128];
     uint8_t meta_cross_left[256] = {0};
+    uint64_t pair_span[256] = {0}; // bit (a << 7 | b): some merge rule joins a token ending in ASCII a to one starting with ASCII b
     std::vector<uint8_t> vocab_arena;
     std::vector<VocabSlot> vocab_slots;
     uint64_t vocab_mask = 0;
@@ -1084,6 +1085,10 @@ void merges_parse_worker(int tid, int, void* vctx) {
                     eng->merged_by_rank[rank] = idm;
                     eng->insert_pair_atomic(ida, idb, rank);
                     if (eng->is_metaspace) {
+                        if (ta.back() < 0x80u && tb[0] < 0x80u) {
+                            const uint32_t ix = static_cast<uint32_t>(ta.back()) << 7 | tb[0];
+                            __atomic_fetch_or(&eng->pair_span[ix >> 6], 1ULL << (ix & 63), __ATOMIC_RELAXED);
+                        }
                         bool b_starts_meta = tb.size() >= 3 && tb[0] == 0xE2u && tb[1] == 0x96u && tb[2] == 0x81u;
                         bool a_ends_meta = ta.size() >= 3 && ta[ta.size() - 3] == 0xE2u && ta[ta.size() - 2] == 0x96u && ta[ta.size() - 1] == 0x81u;
                         if (b_starts_meta && !a_ends_meta && !ta.empty()) ctx->slice_meta_left[static_cast<size_t>(tid) * 256u + ta.back()] = 1;
@@ -1466,6 +1471,28 @@ inline const uint8_t* next_metaspace_end(const BpeEngine& eng, const uint8_t* po
     }
     return p;
 }
+// The first index in 1..len-1 where a boundary between two ASCII characters is never joined by a merge rule (0 if none):
+// the merge walks of the two sides cannot interact, so each side can be encoded, and cached, on its own. Characters
+// are walked as init_metaspace_syms decodes them, so a malformed lead byte that swallows an ASCII byte is never split.
+inline size_t first_unjoined_boundary(const BpeEngine& eng, const uint8_t* ptr, size_t len) {
+    const uint8_t* q = ptr;
+    const uint8_t* end = ptr + len;
+    uint32_t prev = 0x80u;
+    while (q < end) {
+        const uint32_t b = *q;
+        if (b >= 0x80u) {
+            uint32_t cp = 0;
+            q += decode_utf8(q, end, cp);
+            prev = 0x80u;
+            continue;
+        }
+        const uint32_t ix = prev << 7 | b;
+        if (prev < 0x80u && prev != ' ' && b != ' ' && !((eng.pair_span[ix >> 6] >> (ix & 63)) & 1u)) return static_cast<size_t>(q - ptr);
+        prev = b;
+        ++q;
+    }
+    return 0;
+}
 inline int init_metaspace_syms(const BpeEngine& eng, const uint8_t* ptr, size_t len, uint32_t* syms) {
     const uint8_t* q = ptr;
     const uint8_t* end = ptr + len;
@@ -1577,6 +1604,27 @@ inline int resolve_short(const BpeEngine& eng, const uint8_t* ptr, size_t len, u
     if (n <= 3) memo_put(eng, w0, w1, len, static_cast<uint64_t>(syms[0]) | (n > 1 ? static_cast<uint64_t>(syms[1]) << 20 : 0) | (n > 2 ? static_cast<uint64_t>(syms[2]) << 40 : 0) | (static_cast<uint64_t>(n) << 60));
     return n;
 }
+inline void bpe_encode_piece_direct(const BpeEngine& eng, const uint8_t* ptr, size_t len, bool safe8, ThreadCaches& tc, int32_t*& out);
+// Encodes a piece as the runs between its unjoined boundaries, the first one at `cut`; false when it has none. A loop,
+// not a recursion: a piece can hold a boundary every other byte. Out of line so byte-level vocabularies keep their hot path.
+__attribute__((noinline)) bool encode_split_piece(const BpeEngine& eng, const uint8_t* ptr, size_t len, ThreadCaches& tc, int32_t*& out) {
+    size_t cut = first_unjoined_boundary(eng, ptr, len);
+    if (!cut) return false;
+    do {
+        bpe_encode_piece_direct(eng, ptr, cut, false, tc, out);
+        ptr += cut; len -= cut;
+        cut = first_unjoined_boundary(eng, ptr, len);
+    } while (cut);
+    bpe_encode_piece_direct(eng, ptr, len, false, tc, out);
+    return true;
+}
+__attribute__((noinline)) int resolve_short_metaspace(const BpeEngine& eng, ThreadCaches& tc, const uint8_t* ptr, size_t len, uint64_t w0, uint64_t w1, uint32_t* syms) {
+    int32_t buf[48], *o = buf;
+    if (!encode_split_piece(eng, ptr, len, tc, o)) return resolve_short(eng, ptr, len, w0, w1, syms);
+    const int n = static_cast<int>(o - buf);
+    for (int i = 0; i < n; ++i) syms[i] = static_cast<uint32_t>(buf[i]);
+    return n;
+}
 // Direct pointer-writing BPE encoder (zero std::vector::push_back overhead!).
 // Caller guarantees out has at least len + 16 tokens of slack (SlabArena::ensure_space).
 inline void bpe_encode_piece_direct(
@@ -1621,7 +1669,7 @@ inline void bpe_encode_piece_direct(
             return;
         }
         uint32_t syms[16];
-        const int n = resolve_short(eng, ptr, len, w0, w1, syms);
+        const int n = eng.is_metaspace ? resolve_short_metaspace(eng, tc, ptr, len, w0, w1, syms) : resolve_short(eng, ptr, len, w0, w1, syms);
         if (small) {
             if (n <= 3 && syms[0] < SMALL_TOK_LIMIT && (n < 2 || syms[1] < SMALL_TOK_LIMIT) && (n < 3 || syms[2] < SMALL_TOK_LIMIT)) {
                 sl->w = w0;
@@ -1653,6 +1701,18 @@ inline void bpe_encode_piece_direct(
             out[2] = static_cast<int32_t>(mslot->toks[2]);
             out[3] = static_cast<int32_t>(mslot->toks[3]);
             out += mslot->ntoks;
+            return;
+        }
+    }
+    if (eng.is_metaspace) {
+        int32_t* start = out;
+        if (encode_split_piece(eng, ptr, len, tc, out)) {
+            const size_t n = static_cast<size_t>(out - start);
+            if (mslot && n <= 4) {
+                mslot->hash = h; mslot->blen = static_cast<uint8_t>(len); mslot->ntoks = static_cast<uint8_t>(n);
+                for (size_t i = 0; i < n; ++i) mslot->toks[i] = static_cast<uint32_t>(start[i]);
+                std::memcpy(mslot->bytes, ptr, len);
+            }
             return;
         }
     }
@@ -2317,6 +2377,7 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
         if (mctx.byte_merge.load() != 0) {
             eng->nl_cross_merge = true;
             std::memset(eng->meta_cross_left, 1, sizeof(eng->meta_cross_left));
+            std::memset(eng->pair_span, 0xFF, sizeof(eng->pair_span));
         } else {
             eng->nl_cross_merge = (mctx.nl_cross.load() != 0);
             for (int t = 0; t < actual_nt; ++t) {
