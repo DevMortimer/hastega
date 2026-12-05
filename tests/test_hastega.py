@@ -168,6 +168,26 @@ def test_cli_bake_writes_a_packed_stream(tokenizer_path, tmp_path, capsys):
     assert all(len(r) <= 128 for r in packed.column("input_ids").to_pylist())
 
 
+def test_non_nfc_text_deep_in_a_long_row_is_refused(tokenizer_path):
+    ours = hastega.Tokenizer.from_file(tokenizer_path)
+    rows = ["plain ascii words " * 400 + "cafe\u0301 " + "more words " * 400, "tail"]
+    with pytest.raises(hastega.UnsupportedError):
+        hastega.encode(pa.array(rows), ours)
+
+
+def test_shards_hold_the_same_rows_in_order(tokenizer_path, tmp_path):
+    src = tmp_path / "in.parquet"
+    pq.write_table(pa.table({"text": TEXTS * 10}), src, compression="snappy")
+    single, shard_dir = tmp_path / "one.arrow", tmp_path / "shards"
+    hastega.bake(src, tokenizer_path, single, seq_length=128, eos_token=EOS)
+    stats = hastega.bake(src, tokenizer_path, shard_dir, seq_length=128, eos_token=EOS, shards=3)
+    names = sorted(p.name for p in shard_dir.iterdir())
+    assert names == [f"data-{i:05d}-of-00003.arrow" for i in range(3)]
+    parts = [pa.ipc.open_stream(shard_dir / name).read_all() for name in names]
+    assert pa.concat_tables(parts).equals(pa.ipc.open_stream(single).read_all())
+    assert stats["sequences"] == sum(p.num_rows for p in parts)
+
+
 def test_console_script_module_runs(tokenizer_path):
     done = subprocess.run([sys.executable, "-m", "hastega.cli", "--version"], capture_output=True, text=True, timeout=60)
     assert done.stdout.startswith("hastega ")

@@ -24,9 +24,9 @@ Build the wheels into =dist/= with =scripts/build_wheels.sh= (the macOS one comp
 * What it does
 
 1. *Parquet decode.* One pass over a Snappy or uncompressed string column, split across threads, writing straight into Arrow string buffers (plain and dictionary pages). Other files fall back to PyArrow.
-2. *Tokenize.* Reads =tokenizer.json= itself, then runs byte-level BPE or Gemma 4 metaspace BPE (=Replace(" ", "▁")= with =<0xXX>= byte fallback) across threads with AVX2 and NEON fast paths for ASCII and a 3-tier per-thread word cache. Output ids match Hugging Face =tokenizers= exactly.
+2. *Tokenize.* Reads =tokenizer.json= itself, then runs byte-level BPE or Gemma 4 metaspace BPE (=Replace(" ", "▁")= with =<0xXX>= byte fallback) across threads with AVX2 and NEON fast paths for ASCII, a 3-tier per-thread word cache whose slots are prefetched a batch of pre-tokens ahead, and a word memo shared by all threads so each distinct word is merged once per process. Output ids match Hugging Face =tokenizers= exactly.
 3. *Pack.* Best-fit-decreasing packing with an O(1) two-level bitset to find the tightest sequence that still fits. Output is =input_ids= and =seq_lengths= (the length of each document inside a sequence).
-4. *Write.* Arrow buffers are handed to PyArrow without copying, then written as an Arrow IPC stream.
+4. *Write.* Arrow buffers are handed to PyArrow without copying, then written as one Arrow IPC stream, or as several streams written in parallel (=shards=, below).
 
 * Python
 
@@ -39,6 +39,8 @@ ids = hastega.encode(table["text"], tok, eos_id=tok.token_to_id("<|endoftext|>")
 packed = hastega.pack(ids, 2048)          # pyarrow.Table: input_ids, seq_lengths
 hastega.bake("docs.parquet", "tokenizer.json", "packed.arrow", seq_length=2048)
 #+END_SRC
+
+Parallel write: =hastega.bake(..., shards=4)= or =hastega bake ... --shards 4= writes =out= as a directory of =data-00000-of-00004.arrow= streams holding consecutive rows in order, one thread each. A single stream is bound by one core copying into the page cache; =hastega.write_shards(table, directory, shards)= does the same for any table.
 
 * What it refuses
 
@@ -63,11 +65,15 @@ Reference run: 100,000 FineWeb-Edu rows (about 100M tokens) on 16 pinned AMD EPY
 | Nemotron-3.5-Lightning | rows/s | 3,032 | 129,199 | 42.6x |
 | Gemma-4-26B-A4B | rows/s | 1,080 | 40,064 | 37.1x |
 
-Tokenization rows measure the tokenize step alone; rows/s rows include load, tokenize, pack and write.
+Tokenization rows measure the tokenize step alone; rows/s rows include load, tokenize, pack and write. This table was measured with the earlier engine build, before the shared word memo and the parallel write.
 
 Quick check on a laptop (Apple M5, same file, Qwen3 tokenizer, =hastega bake=): load 0.7 s, encode 3.1 s (33M tokens per second), pack 0.25 s, write 0.5 s.
 
 The SIMD pre-tokenizer scans and 3-tier word cache lookup raise tokenize-only throughput on that laptop (10 threads, 20,000 FineWeb-Edu rows, about 20M tokens, median of 5 interleaved runs, ids identical to the previous build on all seven tokenizers and to =tokenizers= on 500 rows each): Qwen3 140M to 162M tokens per second, Mistral-Small-4 159M to 220M, GPT-OSS 172M to 209M, Gemma 4 91M to 94M, geometric mean +18%. The seven-family summary is in =benchmarks/hastega_v3_7family_receipt.json=.
+
+Quick check on a desktop (AMD Ryzen 5 5600G, 12 threads pinned, 100,000 FineWeb-Edu rows, cold launches, median of 5 against one stock launch): the stock =datasets= plus =tokenizers= tokenization step takes 51.5 s for Qwen3 and 45.8 s for Gemma 4; this engine takes 0.452 s (114x) and 0.601 s (76x), with identical content digests. For Qwen3 the 12-thread wall time splits into about 119 ms of Parquet decode, 116 ms of pre-token splitting, 177 ms of word lookup and merging, and 42 ms of sharded write.
+
+Tried and left out: a 2,048-entry table of whole-word tokens (24 KiB, built from the loaded vocabulary and merges) plus one-byte token slots, checked inside the pre-token loop. Its ids were identical on all seven tokenizers, but it was slower (Qwen3 0.468 s against 0.452 s, Gemma 4 0.653 s against 0.601 s), because the per-thread cache already keeps hot words close and the batch prefetch hides its misses.
 
 * Tests
 

@@ -6,6 +6,7 @@ import ctypes
 import os
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -15,7 +16,7 @@ import pyarrow.parquet as pq
 from . import _native as n
 from ._native import UnsupportedError
 
-__all__ = ["Tokenizer", "UnsupportedError", "bake", "encode", "pack", "read_parquet"]
+__all__ = ["Tokenizer", "UnsupportedError", "bake", "encode", "pack", "read_parquet", "write_shards"]
 __version__ = "0.1.0"
 
 
@@ -153,10 +154,13 @@ def encode(
         [(res.slabs[s].ptr, res.slabs[s].bytes, res.slabs[s].is_mmap) for s in range(res.num_slabs)],
     )
     if res.nfc_count > 0:
-        flagged = np.ctypeslib.as_array(ctypes.cast(res.nfc_rows_ptr, ctypes.POINTER(ctypes.c_int64)), shape=(res.nfc_count,))
-        for row in flagged:
-            text = texts[int(row)].as_py()
-            if isinstance(text, str) and not unicodedata.is_normalized("NFC", text):
+        # Each window is (row, from, to) in bytes around a character NFC could change; only those spans need the exact check.
+        windows = np.ctypeslib.as_array(ctypes.cast(res.nfc_rows_ptr, ctypes.POINTER(ctypes.c_int64)), shape=(res.nfc_count, 3))
+        row, raw = -1, b""
+        for r, a, b in windows.tolist():
+            if r != row:
+                row, raw = r, texts[r].as_buffer().to_pybytes()
+            if not unicodedata.is_normalized("NFC", raw[a:b].decode("utf-8")):
                 raise UnsupportedError("the tokenizer normalizes to NFC and the input is not NFC")
     out = []
     for k in range(res.num_chunks):
@@ -229,6 +233,28 @@ def pack(
     )
 
 
+WRITE_SHARD_BYTES = 64 << 20
+
+
+def write_shards(table: pa.Table, directory: str | os.PathLike[str], shards: int) -> list[str]:
+    """Write ``table`` as ``shards`` Arrow IPC streams of consecutive rows, one thread each, and return their file names in row order.
+
+    One writer is bound by a single core copying into the page cache, so independent streams scale with the cores.
+    """
+    shards = max(1, min(shards, table.num_rows))
+    names = [f"data-{i:05d}-of-{shards:05d}.arrow" for i in range(shards)]
+    os.makedirs(directory, exist_ok=True)
+
+    def write(i: int) -> None:
+        first, last = table.num_rows * i // shards, table.num_rows * (i + 1) // shards
+        with pa.OSFile(os.path.join(directory, names[i]), "wb") as sink, pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table.slice(first, last - first), max_chunksize=1024)
+
+    with ThreadPoolExecutor(shards) as pool:
+        list(pool.map(write, range(shards)))
+    return names
+
+
 def bake(
     parquet: str | os.PathLike[str],
     tokenizer_json: str | os.PathLike[str],
@@ -240,8 +266,12 @@ def bake(
     max_length: int | None = None,
     split_overflow: bool = False,
     threads: int | None = None,
+    shards: int = 1,
 ) -> dict:
-    """Parquet text column to a packed Arrow IPC stream at ``out``; returns row, token and timing counts."""
+    """Parquet text column to a packed Arrow IPC stream at ``out``; returns row, token and timing counts.
+
+    With ``shards`` above 1, ``out`` is a directory that receives that many streams written in parallel (see ``write_shards``).
+    """
     t0 = time.perf_counter()
     tokenizer = Tokenizer.from_file(tokenizer_json, threads)
     eos_id = None
@@ -255,9 +285,12 @@ def bake(
     t2 = time.perf_counter()
     packed = pack(ids, seq_length, split_overflow=split_overflow, threads=threads)
     t3 = time.perf_counter()
-    Path(out).parent.mkdir(parents=True, exist_ok=True)
-    with pa.OSFile(os.fspath(out), "wb") as sink, pa.ipc.new_stream(sink, packed.schema) as writer:
-        writer.write_table(packed, max_chunksize=1024)
+    if shards > 1:
+        write_shards(packed, out, shards)
+    else:
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        with pa.OSFile(os.fspath(out), "wb") as sink, pa.ipc.new_stream(sink, packed.schema) as writer:
+            writer.write_table(packed, max_chunksize=1024)
     t4 = time.perf_counter()
     tokens = sum(len(chunk.values) for chunk in ids.chunks)
     return {
