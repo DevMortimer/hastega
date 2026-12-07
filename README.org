@@ -53,7 +53,23 @@ hastega only runs what it can reproduce exactly, and raises =hastega.Unsupported
 
 * Benchmarks
 
-Reference run: 100,000 FineWeb-Edu rows (about 100M tokens) on 16 pinned AMD EPYC 7R13 CPUs (Hugging Face Jobs =cpu-xl=), the whole pipeline from Parquet file to packed Arrow against the stock =datasets= plus =tokenizers= pipeline. Three interleaved repeats per side after a warm-up, with every output checked against the stock one (inputs, batch digests, cold launches).
+Official 16-CPU 3-repeat reference run (100,000 FineWeb-Edu rows, about 100M tokens, 16 pinned CPUs, three interleaved repeats per side after warm-up with exact output digest checks): Qwen3-4B full data-prep reaches *132.08x* over stock =datasets= plus =tokenizers= (up from 99.3x on the initial v3 engine below).
+
+Hastega v10 (single 2,463-line C++17 file) on 12 pinned AMD Ryzen 5 5600G threads across all 7 tokenizer families (100,000 FineWeb-Edu rows, 482.4 MB text, 6/6 interleaved AB/BA wins per family, 0 mismatches vs Hugging Face =tokenizers= and exact match with PyArrow):
+
+| Tokenizer | v10 wall (ms) | Throughput (M tok/s) | Speedup vs stock (51.95 s) |
+|-----------+---------------+----------------------+----------------------------|
+| Qwen3-4B | 270.96 | 383.81 | 191.73x |
+| Mistral-Small-4 | 291.22 | 359.32 | 178.39x |
+| Nemotron-3.5-Lightning | 295.63 | 353.96 | 175.73x |
+| Gemma-4-26B-A4B | 296.59 | 349.06 | 175.16x |
+| Muse-Glimmer-30B | 297.28 | 339.59 | 174.75x |
+| Inkling-2-Small | 302.24 | 365.36 | 171.88x |
+| GPT-OSS-20B | 303.03 | 332.22 | 171.43x |
+
+The seven-family v10 receipt is in =benchmarks/hastega_v10_7family_receipt.json=.
+
+Earlier v3 baseline reference run (100,000 FineWeb-Edu rows, about 100M tokens, on 16 pinned AMD EPYC 7R13 CPUs, Hugging Face Jobs =cpu-xl=), the whole pipeline from Parquet file to packed Arrow against the stock =datasets= plus =tokenizers= pipeline. Three interleaved repeats per side after a warm-up, with every output checked against the stock one (inputs, batch digests, cold launches).
 
 | Tokenizer | Unit | Stock | hastega | Gain |
 |-----------+------+-------+---------+------|
