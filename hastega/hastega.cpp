@@ -33,9 +33,7 @@ void* parallel_trampoline(void* arg) {
     return nullptr;
 }
 void run_parallel(int nthreads, void (*fn)(int tid, int nthreads, void* ctx), void* ctx) {
-    if (nthreads <= 1) {
-        fn(0, 1, ctx); return;
-    }
+    if (nthreads <= 1) { fn(0, 1, ctx); return; }
     std::vector<pthread_t> threads(static_cast<size_t>(nthreads - 1));
     std::vector<ParallelRange> args(static_cast<size_t>(nthreads));
     for (int i = 0; i < nthreads; ++i) args[i] = {fn, ctx, i, nthreads};
@@ -43,13 +41,63 @@ void run_parallel(int nthreads, void (*fn)(int tid, int nthreads, void* ctx), vo
     fn(0, nthreads, ctx);
     for (int i = 1; i < nthreads; ++i) pthread_join(threads[i - 1], nullptr);
 }
-void* alloc_huge(size_t nbytes, int* is_mmap) {
+struct HugePool {
+    static constexpr size_t kMinKeep = 256ULL << 20, kMaxBytes = 1024ULL << 20, kMaxEnt = 2;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    struct Ent { void* p; size_t cap; };
+    std::vector<Ent> freelist; size_t total = 0; bool warmed = false;
+    void* take(size_t need, size_t* out_cap) {
+        pthread_mutex_lock(&mu);
+        size_t best = SIZE_MAX, best_cap = SIZE_MAX, lim = std::max<size_t>(need * 2, need + (size_t(128) << 20));
+        for (size_t i = 0; i < freelist.size(); ++i)
+            if (freelist[i].cap >= need && freelist[i].cap <= lim && freelist[i].cap < best_cap) { best = i; best_cap = freelist[i].cap; }
+        void* p = nullptr;
+        if (best != SIZE_MAX) { p = freelist[best].p; *out_cap = freelist[best].cap; total -= *out_cap; freelist[best] = freelist.back(); freelist.pop_back(); }
+        pthread_mutex_unlock(&mu); return p;
+    }
+    bool give(void* p, size_t cap) {
+        if (cap < kMinKeep) return false;
+        pthread_mutex_lock(&mu);
+        bool kept = (freelist.size() < kMaxEnt && total + cap <= kMaxBytes);
+        if (kept) { freelist.push_back({p, cap}); total += cap; }
+        pthread_mutex_unlock(&mu); return kept;
+    }
+    void prewarm() {
+        pthread_mutex_lock(&mu); if (warmed) { pthread_mutex_unlock(&mu); return; } warmed = true; pthread_mutex_unlock(&mu);
+        long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGESIZE), ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+        if (pages <= 0 || psz <= 0) return;
+        uint64_t ram = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz);
+        if (ram < (4ULL << 30)) return;
+        const int nt = std::max(1, std::min<int>(12, ncpu > 0 ? static_cast<int>(ncpu) : 4));
+        auto warm_one = [&](size_t cap) {
+            void* p = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) return;
+#ifdef MADV_HUGEPAGE
+            ::madvise(p, cap, MADV_HUGEPAGE);
+#endif
+            struct Tctx { uint8_t* p; size_t cap; } tc{static_cast<uint8_t*>(p), cap};
+            run_parallel(nt, [](int tid, int nth, void* vc) {
+                auto* c = static_cast<Tctx*>(vc); size_t a = (c->cap * tid) / nth, b = (c->cap * (tid + 1)) / nth;
+                for (size_t i = a; i < b; i += 4096) c->p[i] = 0;
+            }, &tc);
+            if (!give(p, cap)) ::munmap(p, cap);
+        };
+        warm_one(512ULL << 20);
+    }
+    ~HugePool() { for (const auto& e : freelist) ::munmap(e.p, e.cap); }
+};
+HugePool g_hpool;
+void* alloc_huge_raw(size_t nbytes, int* is_mmap, size_t* actual_cap = nullptr, bool need_zero = false) {
     size_t sz = std::max<size_t>(4096, nbytes);
     void* p = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p != MAP_FAILED) {
-        *is_mmap = 1; return p;
-    }
-    *is_mmap = 0; return std::malloc(sz);
+    if (p != MAP_FAILED) { *is_mmap = 1; if (actual_cap) *actual_cap = sz; return p; }
+    *is_mmap = 0; if (actual_cap) *actual_cap = sz; return need_zero ? std::calloc(1, sz) : std::malloc(sz);
+}
+void* alloc_huge(size_t nbytes, int* is_mmap, size_t* actual_cap = nullptr, bool need_zero = false) {
+    size_t sz = std::max<size_t>(4096, nbytes);
+    if (sz >= (2ULL << 20)) sz = (sz + (2ULL << 20) - 1u) & ~((2ULL << 20) - 1u);
+    if (!need_zero) { size_t cap = 0; if (void* p = g_hpool.take(sz, &cap)) { *is_mmap = 1; if (actual_cap) *actual_cap = cap; return p; } }
+    return alloc_huge_raw(sz, is_mmap, actual_cap, need_zero);
 }
 struct SnapTag { uint32_t offmask; uint16_t hi; uint8_t len; uint8_t adv; };
 struct SnapTags {
@@ -122,7 +170,7 @@ bool snappy_uncompress_plain_fused(
     size_t uncomp_len = 0; uint32_t shift = 0;
     while (p < end && shift < 35) { uint8_t b = *p++; uncomp_len |= static_cast<size_t>(b & 0x7F) << shift; if (!(b & 0x80)) break; shift += 7; }
     if (uncomp_len != expected_len) return false;
-    constexpr size_t kWin = 65536, kFlush = 196608, kBufSz = kFlush + kWin + 256;
+    constexpr size_t kWin = 65536, kFlush = 393216, kBufSz = kFlush + kWin + 256;
     if (ring.size() < kBufSz) ring.resize(kBufSz);
     uint8_t* const buf = ring.data(); uint8_t* const buf_flush = buf + kFlush; uint8_t* out = buf;
     size_t buf_parsed = 0, shifted = 0; bool hdr_done = (max_def == 0);
@@ -466,8 +514,9 @@ void parquet_chunked_worker(int, int, void* vctx) {
 extern "C" {
 void hastega_free_buf(void* p) { std::free(p); }
 void hastega_free_huge(void* p, uint64_t sz, int is_mmap) {
-    if (!p) return; if (is_mmap) ::munmap(p, std::max<size_t>(4096, static_cast<size_t>(sz)));
-    else std::free(p);
+    if (!p) return;
+    size_t n = std::max<size_t>(4096, static_cast<size_t>(sz));
+    if (is_mmap) { if (!g_hpool.give(p, n)) ::munmap(p, n); } else std::free(p);
 }
 struct ParquetChunkedResult {
     void* data_pool; uint64_t data_pool_bytes;
@@ -533,11 +582,11 @@ int hastega_parquet_decode_string_chunks(
         total_pool += cap; total_offs += static_cast<uint64_t>(data_pages[i].num_values) + 1ULL; total_rows += data_pages[i].num_values;
     }
     if (expected_rows >= 0 && total_rows != expected_rows) { ::munmap(mapped, map_len); res->status = -113; return -113; }
-    int is_mmap = 0; uint8_t* data_pool = static_cast<uint8_t*>(alloc_huge(static_cast<size_t>(total_pool), &is_mmap));
+    int is_mmap = 0; size_t pool_cap = 0; uint8_t* data_pool = static_cast<uint8_t*>(alloc_huge(static_cast<size_t>(total_pool), &is_mmap, &pool_cap));
     int32_t* off_pool = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total_offs) * sizeof(int32_t)));
     auto* chunks = static_cast<ParquetChunkDesc*>(std::malloc(np * sizeof(ParquetChunkDesc)));
     if (!data_pool || !off_pool || !chunks) {
-        ::munmap(mapped, map_len); hastega_free_huge(data_pool, total_pool, is_mmap); std::free(off_pool); std::free(chunks);
+        ::munmap(mapped, map_len); hastega_free_huge(data_pool, pool_cap, is_mmap); std::free(off_pool); std::free(chunks);
         res->status = -114; return -114;
     }
     std::vector<size_t> page_order(np);
@@ -551,7 +600,7 @@ int hastega_parquet_decode_string_chunks(
     int nt = std::max(1, std::min(num_threads, static_cast<int>(np))); run_parallel(nt, parquet_chunked_worker, &ctx);
     ::munmap(mapped, map_len);
     if (ctx.err.load() != 0) {
-        hastega_free_huge(data_pool, total_pool, is_mmap); std::free(off_pool); std::free(chunks);
+        hastega_free_huge(data_pool, pool_cap, is_mmap); std::free(off_pool); std::free(chunks);
         res->status = ctx.err.load(); return res->status;
     }
     size_t total_val_bytes = 0;
@@ -567,7 +616,7 @@ int hastega_parquet_decode_string_chunks(
             }
         }
     }
-    res->data_pool = data_pool; res->data_pool_bytes = total_pool; res->data_pool_mmap = is_mmap;
+    res->data_pool = data_pool; res->data_pool_bytes = pool_cap; res->data_pool_mmap = is_mmap;
     res->num_chunks = static_cast<int32_t>(np); res->off_pool = off_pool; res->val_pool = val_pool;
     res->chunks = chunks; res->num_rows = total_rows; res->status = 0; return 0;
 }
@@ -603,134 +652,64 @@ struct BfdPackCtx {
 };
 void bfd_pack_pass1_worker(int, int, void* vctx) {
     auto* ctx = static_cast<BfdPackCtx*>(vctx);
-    const int32_t S = ctx->seq_length;
-    const bool use_2lvl = (S <= 4096);
-    const auto& ends = *ctx->chunk_row_ends;
-    std::vector<FragChunked> frags;
-    std::vector<int32_t> head(static_cast<size_t>(S + 1), -1);
-    std::vector<int32_t> tail(static_cast<size_t>(S + 1), -1);
-    std::vector<int32_t> next_bin, bin_head, bin_tail, bin_cnt, frag_next, bins_len;
-    const size_t nwords = static_cast<size_t>((S + 63) / 64);
-    std::vector<uint64_t> bits(nwords, 0); std::vector<int32_t> touched_spaces;
+    const int32_t S = ctx->seq_length; const bool use_2lvl = (S <= 4096); const auto& ends = *ctx->chunk_row_ends;
+    std::vector<FragChunked> frags; std::vector<int32_t> head(static_cast<size_t>(S + 1), -1), tail(static_cast<size_t>(S + 1), -1);
+    std::vector<int32_t> next_bin, bin_head, bin_tail, bin_cnt, frag_next, bins_len, touched_spaces;
+    const size_t nwords = static_cast<size_t>((S + 63) / 64); std::vector<uint64_t> bits(nwords, 0);
     while (true) {
-        int64_t bi = ctx->next_batch.fetch_add(1, std::memory_order_relaxed);
-        if (bi >= ctx->num_batches) break;
-        int64_t r0 = bi * ctx->batch_rows;
-        int64_t r1 = std::min(r0 + ctx->batch_rows, ctx->num_rows);
-        frags.clear();
-        frags.reserve(static_cast<size_t>(r1 - r0));
-        // Locate starting chunk via binary search on chunk_row_ends
+        int64_t bi = ctx->next_batch.fetch_add(1, std::memory_order_relaxed); if (bi >= ctx->num_batches) break;
+        int64_t r0 = bi * ctx->batch_rows, r1 = std::min(r0 + ctx->batch_rows, ctx->num_rows);
+        frags.clear(); frags.reserve(static_cast<size_t>(r1 - r0));
         size_t ci = static_cast<size_t>(std::upper_bound(ends.begin(), ends.end(), r0) - ends.begin());
-        int64_t r = r0;
-        while (r < r1 && ci < static_cast<size_t>(ctx->num_chunks)) {
-            int64_t cstart = (ci == 0) ? 0 : ends[ci - 1];
-            int64_t cend = ends[ci];
-            int64_t local_end = std::min(r1, cend) - cstart;
+        for (int64_t r = r0; r < r1 && ci < static_cast<size_t>(ctx->num_chunks); ++ci) {
+            int64_t cstart = (ci == 0) ? 0 : ends[ci - 1], cend = ends[ci], local_end = std::min(r1, cend) - cstart;
             const ListChunkDesc& ch = ctx->chunks[ci];
             for (int64_t lr = r - cstart; lr < local_end; ++lr) {
-                int64_t ar = lr + ch.array_offset;
-                int64_t o0, o1;
-                if (ch.is_large) {
-                    const auto* op = static_cast<const int64_t*>(ch.offsets_ptr);
-                    o0 = op[ar]; o1 = op[ar + 1];
-                } else {
-                    const auto* op = static_cast<const int32_t*>(ch.offsets_ptr);
-                    o0 = op[ar]; o1 = op[ar + 1];
-                }
-                int64_t len = o1 - o0;
-                if (len <= 0) continue;
+                int64_t ar = lr + ch.array_offset, o0, o1;
+                if (ch.is_large) { const auto* op = static_cast<const int64_t*>(ch.offsets_ptr); o0 = op[ar]; o1 = op[ar + 1]; }
+                else { const auto* op = static_cast<const int32_t*>(ch.offsets_ptr); o0 = op[ar]; o1 = op[ar + 1]; }
+                int64_t len = o1 - o0; if (len <= 0) continue;
                 const int32_t* vp = ch.values_ptr + o0;
-                if (len <= S) {
-                    frags.push_back({vp, static_cast<int32_t>(len)});
-                } else if (ctx->split_overflow == 0) {
-                    frags.push_back({vp, S});
-                } else {
-                    int64_t pos = 0, rem = len;
-                    while (rem > 0) {
-                        int32_t take = static_cast<int32_t>(std::min<int64_t>(rem, S));
-                        frags.push_back({vp + pos, take});
-                        pos += take; rem -= take;
-                    }
-                }
+                if (len <= S) frags.push_back({vp, static_cast<int32_t>(len)});
+                else if (ctx->split_overflow == 0) frags.push_back({vp, S});
+                else for (int64_t pos = 0, rem = len; rem > 0;) { int32_t tk = static_cast<int32_t>(std::min<int64_t>(rem, S)); frags.push_back({vp + pos, tk}); pos += tk; rem -= tk; }
             }
             r = std::min(r1, cend);
-            ++ci;
         }
-        auto& out = (*ctx->batches)[static_cast<size_t>(bi)];
-        if (frags.empty()) continue;
-        std::stable_sort(frags.begin(), frags.end(), [](const FragChunked& a, const FragChunked& b) {
-            return a.len > b.len;
-        });
-        uint64_t l1 = 0;
-        uint64_t l2[64] = {0};
-        if (!use_2lvl) std::fill(bits.begin(), bits.end(), 0ULL);
+        auto& out = (*ctx->batches)[static_cast<size_t>(bi)]; if (frags.empty()) continue;
+        std::stable_sort(frags.begin(), frags.end(), [](const FragChunked& a, const FragChunked& b) { return a.len > b.len; });
+        uint64_t l1 = 0, l2[64] = {0}; if (!use_2lvl) std::fill(bits.begin(), bits.end(), 0ULL);
         next_bin.clear(); bin_head.clear(); bin_tail.clear(); bin_cnt.clear(); bins_len.clear(); touched_spaces.clear();
         frag_next.assign(frags.size(), -1); bin_head.reserve(frags.size()); bin_tail.reserve(frags.size());
         bin_cnt.reserve(frags.size()); bins_len.reserve(frags.size()); next_bin.reserve(frags.size());
         auto find_best = [&](int32_t L) -> int32_t {
             if (L >= S) return -1;
             if (use_2lvl) {
-                int w = L >> 6, b = L & 63;
-                uint64_t m = l2[w] & (~0ULL << b);
+                int w = L >> 6, b = L & 63; uint64_t m = l2[w] & (~0ULL << b);
                 if (m) return (w << 6) + __builtin_ctzll(m);
-                if (w + 1 < 64) {
-                    uint64_t m1 = l1 & (~0ULL << (w + 1));
-                    if (m1) { int w2 = __builtin_ctzll(m1); return (w2 << 6) + __builtin_ctzll(l2[w2]); }
-                }
+                if (w + 1 < 64) { uint64_t m1 = l1 & (~0ULL << (w + 1)); if (m1) { int w2 = __builtin_ctzll(m1); return (w2 << 6) + __builtin_ctzll(l2[w2]); } }
                 return -1;
             }
-            size_t w = static_cast<size_t>(L >> 6);
-            int b = L & 63;
-            uint64_t m = bits[w] & (~0ULL << b);
+            size_t w = static_cast<size_t>(L >> 6); uint64_t m = bits[w] & (~0ULL << (L & 63));
             if (m) return static_cast<int32_t>((w << 6) + __builtin_ctzll(m));
             for (size_t ww = w + 1; ww < nwords; ++ww) if (bits[ww]) return static_cast<int32_t>((ww << 6) + __builtin_ctzll(bits[ww]));
             return -1;
         };
-        auto set_bit = [&](int32_t sp) {
-            if (use_2lvl) { int w = sp >> 6; l2[w] |= (1ULL << (sp & 63)); l1 |= (1ULL << w); } else bits[static_cast<size_t>(sp >> 6)] |= (1ULL << (sp & 63));
-        };
-        auto clr_bit = [&](int32_t sp) {
-            if (use_2lvl) { int w = sp >> 6; l2[w] &= ~(1ULL << (sp & 63)); if (l2[w] == 0) l1 &= ~(1ULL << w); }
-            else bits[static_cast<size_t>(sp >> 6)] &= ~(1ULL << (sp & 63));
-        };
+        auto set_bit = [&](int32_t sp) { if (use_2lvl) { int w = sp >> 6; l2[w] |= (1ULL << (sp & 63)); l1 |= (1ULL << w); } else bits[static_cast<size_t>(sp >> 6)] |= (1ULL << (sp & 63)); };
+        auto clr_bit = [&](int32_t sp) { if (use_2lvl) { int w = sp >> 6; l2[w] &= ~(1ULL << (sp & 63)); if (l2[w] == 0) l1 &= ~(1ULL << w); } else bits[static_cast<size_t>(sp >> 6)] &= ~(1ULL << (sp & 63)); };
         for (int32_t fi = 0; fi < static_cast<int32_t>(frags.size()); ++fi) {
-            int32_t L = frags[fi].len;
-            int32_t sp = find_best(L);
-            int32_t bidx, rem;
-            if (sp >= 0) {
-                bidx = head[sp];
-                int32_t nxt = next_bin[bidx];
-                head[sp] = nxt;
-                if (nxt < 0) { tail[sp] = -1; clr_bit(sp); }
-                rem = sp - L;
-            } else {
-                bidx = static_cast<int32_t>(bin_head.size());
-                bin_head.push_back(-1); bin_tail.push_back(-1); bin_cnt.push_back(0); bins_len.push_back(0); next_bin.push_back(-1);
-                rem = S - L;
-            }
+            int32_t L = frags[fi].len, sp = find_best(L), bidx, rem;
+            if (sp >= 0) { bidx = head[sp]; int32_t nxt = next_bin[bidx]; head[sp] = nxt; if (nxt < 0) { tail[sp] = -1; clr_bit(sp); } rem = sp - L; }
+            else { bidx = static_cast<int32_t>(bin_head.size()); bin_head.push_back(-1); bin_tail.push_back(-1); bin_cnt.push_back(0); bins_len.push_back(0); next_bin.push_back(-1); rem = S - L; }
             if (bin_head[bidx] < 0) bin_head[bidx] = bin_tail[bidx] = fi; else { frag_next[bin_tail[bidx]] = fi; bin_tail[bidx] = fi; }
             ++bin_cnt[bidx]; bins_len[bidx] += L;
-            if (rem > 0) {
-                next_bin[bidx] = -1;
-                if (head[rem] < 0) {
-                    head[rem] = tail[rem] = bidx;
-                    set_bit(rem);
-                    touched_spaces.push_back(rem);
-                } else {
-                    next_bin[tail[rem]] = bidx;
-                    tail[rem] = bidx;
-                }
-            }
+            if (rem > 0) { next_bin[bidx] = -1; if (head[rem] < 0) { head[rem] = tail[rem] = bidx; set_bit(rem); touched_spaces.push_back(rem); } else { next_bin[tail[rem]] = bidx; tail[rem] = bidx; } }
         }
         for (int32_t sp : touched_spaces) { head[sp] = -1; tail[sp] = -1; }
         out.bin_tok_lens = bins_len; out.bin_doc_counts = bin_cnt; out.ordered_frags.reserve(frags.size());
         int64_t ttoks = 0;
-        for (size_t b = 0; b < bin_head.size(); ++b) {
-            ttoks += bins_len[b];
-            for (int32_t fi = bin_head[b]; fi >= 0; fi = frag_next[fi]) out.ordered_frags.push_back(frags[fi]);
-        }
-        out.total_tokens = ttoks;
-        out.total_docs = static_cast<int64_t>(out.ordered_frags.size());
+        for (size_t b = 0; b < bin_head.size(); ++b) { ttoks += bins_len[b]; for (int32_t fi = bin_head[b]; fi >= 0; fi = frag_next[fi]) out.ordered_frags.push_back(frags[fi]); }
+        out.total_tokens = ttoks; out.total_docs = static_cast<int64_t>(out.ordered_frags.size());
     }
 }
 void bfd_pack_pass2_worker(int, int, void* vctx) {
@@ -795,13 +774,13 @@ int hastega_bfd_pack_arrow_chunked(
     }
     bool out_large = total_toks >= 0x7FFFFFFFLL;
     uint64_t vals_bytes = std::max<uint64_t>(4096, static_cast<uint64_t>(total_toks) * sizeof(int32_t));
-    int vals_mmap = 0;
+    int vals_mmap = 0; size_t vals_cap = 0;
     void* ids_offs = std::malloc(static_cast<size_t>(total_bins + 1) * (out_large ? sizeof(int64_t) : sizeof(int32_t)));
-    int32_t* ids_vals = static_cast<int32_t*>(alloc_huge(static_cast<size_t>(vals_bytes), &vals_mmap));
+    int32_t* ids_vals = static_cast<int32_t*>(alloc_huge_raw(static_cast<size_t>(vals_bytes), &vals_mmap, &vals_cap));
     int32_t* sl_offs = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total_bins + 1) * sizeof(int32_t)));
     int32_t* sl_vals = static_cast<int32_t*>(std::malloc(std::max<size_t>(4, static_cast<size_t>(total_docs) * sizeof(int32_t))));
     if (!ids_offs || !ids_vals || !sl_offs || !sl_vals) {
-        std::free(ids_offs); hastega_free_huge(ids_vals, vals_bytes, vals_mmap); std::free(sl_offs); std::free(sl_vals);
+        std::free(ids_offs); hastega_free_huge(ids_vals, vals_cap, vals_mmap); std::free(sl_offs); std::free(sl_vals);
         res->status = -2; return -2;
     }
     ctx.bin_bases = &bin_bases; ctx.tok_bases = &tok_bases; ctx.doc_bases = &doc_bases;
@@ -813,7 +792,7 @@ int hastega_bfd_pack_arrow_chunked(
     else static_cast<int32_t*>(ids_offs)[total_bins] = static_cast<int32_t>(total_toks);
     sl_offs[total_bins] = static_cast<int32_t>(total_docs);
     res->ids_offsets_ptr = ids_offs; res->ids_values_ptr = ids_vals;
-    res->ids_values_bytes = vals_bytes; res->ids_values_mmap = vals_mmap;
+    res->ids_values_bytes = vals_cap; res->ids_values_mmap = vals_mmap;
     res->large_offsets = out_large ? 1 : 0;
     res->sl_offsets_ptr = sl_offs; res->sl_values_ptr = sl_vals;
     res->num_bins = total_bins; res->total_tokens = total_toks; res->total_docs = total_docs;
@@ -1052,26 +1031,26 @@ struct BpeEngine {
     int32_t single_byte_id[256];
     uint8_t meta_cross_left[256] = {0};
     uint64_t pair_span[256] = {0}; // bit (a << 7 | b): some merge rule joins a token ending in ASCII a to one starting with ASCII b
-    std::vector<uint8_t> vocab_arena;
-    std::vector<VocabSlot> vocab_slots;
+    uint8_t* vocab_arena = nullptr;
+    VocabSlot* vocab_slots = nullptr;
     uint64_t vocab_mask = 0;
     std::atomic<uint64_t>* pair_slots = nullptr; // rank << 40 | left id << 20 | right id: 8 bytes per merge rule
     uint64_t pair_mask = 0;
     std::vector<uint32_t> merged_by_rank;
-    SharedSmallSet* sm_cache = nullptr; int sm_mmap = 0;
-    SharedMed16Set* m16_cache = nullptr; int m16_mmap = 0;
+    SharedSmallSet* sm_cache = nullptr; int sm_mmap = 0; size_t sm_bytes = 0;
+    SharedMed16Set* m16_cache = nullptr; int m16_mmap = 0; size_t m16_bytes = 0;
     std::vector<AddedTok> added;
     uint8_t added_first[256] = {0};
     uint64_t added_bloom2[1024] = {0};
     std::vector<uint32_t> added_by_first[256];
     uint8_t distinct_first_bytes[4] = {0};
     int num_distinct_first = 0;
-    ~BpeEngine() { delete[] pair_slots; hastega_free_huge(sm_cache, sizeof(SharedSmallSet) * SM_SETS, sm_mmap); hastega_free_huge(m16_cache, sizeof(SharedMed16Set) * M16_SETS, m16_mmap); }
+    ~BpeEngine() { std::free(vocab_arena); std::free(vocab_slots); delete[] pair_slots; if (sm_cache) { if (sm_mmap) ::munmap(sm_cache, sm_bytes); else std::free(sm_cache); } if (m16_cache) { if (m16_mmap) ::munmap(m16_cache, m16_bytes); else std::free(m16_cache); } }
     inline VocabSlot* find_vocab_slot(const uint8_t* ptr, size_t len) const {
         if (len > 65535) return nullptr;
         uint64_t h = hash_bytes(ptr, len);
         uint64_t idx = h & vocab_mask;
-        const uint8_t* arena = vocab_arena.data();
+        const uint8_t* arena = vocab_arena;
         while (true) {
             const VocabSlot& s = vocab_slots[idx];
             if (s.id == UINT32_MAX) return nullptr;
@@ -1414,15 +1393,13 @@ inline uint64_t m16_set_index(uint64_t w0, uint64_t w1, size_t len) {
     return ((w0 ^ (w1 * 0x9E3779B97F4A7C15ULL) ^ (len << 56)) * 0xBF58476D1CE4E5B9ULL) >> (64 - M16_SET_BITS);
 }
 struct SlabArena {
-    struct Slab { int32_t* ptr; size_t cap; size_t used; int is_mmap; };
-    std::vector<Slab> slabs;
-    size_t default_cap = 16 * 1024 * 1024;
+    struct Slab { int32_t* ptr; size_t cap, used, alloc_bytes; int is_mmap; };
+    std::vector<Slab> slabs; size_t default_cap = 16 * 1024 * 1024;
     int32_t* ensure_space(size_t need) {
         if (slabs.empty() || slabs.back().used + need > slabs.back().cap) {
-            size_t cap = std::max(default_cap, need + (1 << 20));
-            int is_mm = 0;
-            auto* p = static_cast<int32_t*>(alloc_huge(cap * sizeof(int32_t), &is_mm));
-            slabs.push_back({p, cap, 0, is_mm});
+            size_t cap = std::max(default_cap, need + (1 << 20)), ab = 0; int is_mm = 0;
+            auto* p = static_cast<int32_t*>(alloc_huge_raw(cap * sizeof(int32_t), &is_mm, &ab));
+            slabs.push_back({p, ab / sizeof(int32_t), 0, ab, is_mm});
         }
         return slabs.back().ptr + slabs.back().used;
     }
@@ -1681,8 +1658,7 @@ __attribute__((noinline)) void bpe_encode_long_direct(
 template <class NextEnd>
 inline void encode_pieces(const BpeEngine& eng, const uint8_t* p, const uint8_t* end, ThreadCaches& tc, int32_t*& out, NextEnd next_end) {
     constexpr int kBatch = 48, kCap = kBatch + 18;
-    const uint8_t* starts[kCap];
-    uint64_t ws[kCap], hs[kCap];
+    const uint8_t* starts[kCap]; uint64_t ws[kCap], hs[kCap];
 #ifdef __AVX2__
     const bool simd_ok = eng.plain_ascii_fast, cd_ok = eng.plain_cd_ok;
     const __m256i v_sp = _mm256_set1_epi8(' '), v_lo = _mm256_set1_epi8(31), v_up = _mm256_set1_epi8(63);
@@ -1700,10 +1676,8 @@ inline void encode_pieces(const BpeEngine& eng, const uint8_t* p, const uint8_t*
                     uint32_t m_up = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpgt_epi8(v_lim, _mm256_add_epi8(x, v_up))));
                     uint32_t m_sp = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_cmpeq_epi8(x, v_sp)));
                     uint32_t m_cd = cd_ok ? static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(x, v_cm), _mm256_cmpeq_epi8(x, v_dt)))) : 0u;
-                    uint32_t m_wsp = m_sp & ((m_lo | m_up) >> 1);
-                    uint32_t m_ok_up = m_up & ((m_sp << 1) | 1u) & ((m_lo | m_sp) >> 1);
-                    uint32_t m_ok_cd = m_cd & (m_lo << 1) & (m_sp >> 1);
-                    uint32_t m_bad = ~(m_lo | m_ok_up | m_wsp | m_ok_cd);
+                    uint32_t m_wsp = m_sp & ((m_lo | m_up) >> 1), m_ok_up = m_up & ((m_sp << 1) | 1u) & ((m_lo | m_sp) >> 1);
+                    uint32_t m_ok_cd = m_cd & (m_lo << 1) & (m_sp >> 1), m_bad = ~(m_lo | m_ok_up | m_wsp | m_ok_cd);
                     int bad = m_bad ? __builtin_ctz(m_bad) : 32;
                     uint32_t m_bnd = ((m_wsp | m_ok_cd) & ~1u) & (bad == 32 ? ~0u : ((1u << bad) - 1u));
                     if (bad > 0 && bad < 32 && ((m_sp >> bad) & 1u) && (((m_lo | m_ok_up | m_ok_cd) >> (bad - 1)) & 1u)) m_bnd |= (1u << bad);
@@ -1726,8 +1700,7 @@ inline void encode_pieces(const BpeEngine& eng, const uint8_t* p, const uint8_t*
                 }
             }
 #endif
-            const uint8_t* pe = next_end(q);
-            const size_t len = static_cast<size_t>(pe - q);
+            const uint8_t* pe = next_end(q); const size_t len = static_cast<size_t>(pe - q);
             if (__builtin_expect(len <= 8, 1)) {
                 const uint64_t w0 = load_le_small_fast(q, len, (end - q) >= 8), h = small_hash(w0, len);
                 ws[n] = w0; hs[n] = h; __builtin_prefetch(&eng.sm_cache[h >> (64 - SM_SET_BITS)]);
@@ -1802,26 +1775,36 @@ inline const uint8_t* skip_ascii(const uint8_t* p, const uint8_t* end) {
     while (p < end && *p < 0x80u) ++p;
     return p;
 }
-// Appends (row, from, to) byte windows covering every NFC-unsafe character of a row plus one character each side, the
-// span in which NFC composition and reordering can act, so only those windows need the exact normalization check.
-inline void nfc_windows(const uint8_t* row, const uint8_t* end, int64_t row_id, std::vector<int64_t>& out) {
-    int64_t from = -1, to = 0;
+inline int decode_utf8_strict(const uint8_t* p, const uint8_t* end, uint32_t& cp) {
+    uint8_t b0 = p[0];
+    if (b0 < 0x80u) { cp = b0; return 1; }
+    if (b0 >= 0xC2u && b0 <= 0xDFu && end - p >= 2 && (p[1] & 0xC0u) == 0x80u) { cp = ((b0 & 0x1Fu) << 6) | (p[1] & 0x3Fu); return 2; }
+    if (b0 >= 0xE0u && b0 <= 0xEFu && end - p >= 3 && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+        cp = ((b0 & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu);
+        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) return 3;
+    } else if (b0 >= 0xF0u && b0 <= 0xF4u && end - p >= 4 && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+        cp = ((b0 & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) return 4;
+    }
+    return 0;
+}
+inline bool nfc_pack_windows(const uint8_t* row, const uint8_t* end, std::vector<uint8_t>& out) {
+    const uint8_t *from = nullptr, *to = nullptr;
     for (const uint8_t* p = skip_ascii(row, end); p < end; p = skip_ascii(p, end)) {
-        uint32_t cp = 0; const int st = decode_utf8(p, end, cp);
+        uint32_t cp = 0; const int st = decode_utf8_strict(p, end, cp);
+        if (st == 0) return false;
         if (uni_info(cp) & 8u) {
             const uint8_t* a = p;
             if (a > row) { --a; while (a > row && (*a & 0xC0u) == 0x80u) --a; }
             const uint8_t* b = p + st; uint32_t c2 = 0;
-            if (b < end) b += decode_utf8(b, end, c2);
-            if (from >= 0 && a - row <= to) to = b - row;
-            else {
-                if (from >= 0) { out.push_back(row_id); out.push_back(from); out.push_back(to); }
-                from = a - row; to = b - row;
-            }
+            if (b < end) { int s2 = decode_utf8_strict(b, end, c2); if (s2 == 0) return false; b += s2; }
+            if (from && a <= to) to = b;
+            else { if (from) { out.insert(out.end(), from, to); out.push_back(0); } from = a; to = b; }
         }
         p += st;
     }
-    if (from >= 0) { out.push_back(row_id); out.push_back(from); out.push_back(to); }
+    if (from) { out.insert(out.end(), from, to); out.push_back(0); }
+    return true;
 }
 inline bool ascii_and_no_byte(const uint8_t* p, const uint8_t* end, uint8_t trig) {
 #ifdef __AVX2__
@@ -1837,35 +1820,27 @@ inline bool ascii_and_no_byte(const uint8_t* p, const uint8_t* end, uint8_t trig
 }
 inline const uint8_t* find_trigger2(const uint8_t* p, const uint8_t* end, uint8_t b0, uint8_t b1) {
 #ifdef __AVX2__
-    __m256i v0 = _mm256_set1_epi8(static_cast<char>(b0));
-    __m256i v1 = _mm256_set1_epi8(static_cast<char>(b1));
+    __m256i v0 = _mm256_set1_epi8(static_cast<char>(b0)), v1 = _mm256_set1_epi8(static_cast<char>(b1));
     while (end - p >= 64) {
-        __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-        __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
-        __m256i e0 = _mm256_or_si256(_mm256_cmpeq_epi8(x0, v0), _mm256_cmpeq_epi8(x0, v1));
-        __m256i e1 = _mm256_or_si256(_mm256_cmpeq_epi8(x1, v0), _mm256_cmpeq_epi8(x1, v1));
-        uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_epi8(e0));
+        __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p)), x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 32));
+        uint32_t m0 = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(x0, v0), _mm256_cmpeq_epi8(x0, v1))));
         if (m0) return p + __builtin_ctz(m0);
-        uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_epi8(e1));
+        uint32_t m1 = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(x1, v0), _mm256_cmpeq_epi8(x1, v1))));
         if (m1) return p + 32 + __builtin_ctz(m1);
         p += 64;
     }
     while (end - p >= 32) {
         __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-        __m256i eq = _mm256_or_si256(_mm256_cmpeq_epi8(x, v0), _mm256_cmpeq_epi8(x, v1));
-        uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(eq));
+        uint32_t m = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(x, v0), _mm256_cmpeq_epi8(x, v1))));
         if (m) return p + __builtin_ctz(m);
         p += 32;
     }
 #elif defined(__ARM_NEON)
     uint8x16_t v0 = vdupq_n_u8(b0), v1 = vdupq_n_u8(b1);
     while (end - p >= 16) {
-        uint8x16_t x = vld1q_u8(p);
-        uint8x16_t eq = vorrq_u8(vceqq_u8(x, v0), vceqq_u8(x, v1));
-        uint64x2_t lanes = vreinterpretq_u64_u8(eq);
-        uint64_t lo = vgetq_lane_u64(lanes, 0);
+        uint64x2_t l = vreinterpretq_u64_u8(vorrq_u8(vceqq_u8(vld1q_u8(p), v0), vceqq_u8(vld1q_u8(p), v1)));
+        uint64_t lo = vgetq_lane_u64(l, 0), hi = vgetq_lane_u64(l, 1);
         if (lo) return p + (__builtin_ctzll(lo) >> 3);
-        uint64_t hi = vgetq_lane_u64(lanes, 1);
         if (hi) return p + 8 + (__builtin_ctzll(hi) >> 3);
         p += 16;
     }
@@ -1874,22 +1849,13 @@ inline const uint8_t* find_trigger2(const uint8_t* p, const uint8_t* end, uint8_
     return p;
 }
 inline void encode_document(const BpeEngine& eng, const uint8_t* doc, size_t len, ThreadCaches& tc, int32_t*& out) {
-    const uint8_t* seg = doc;
-    const uint8_t* end = doc + len;
+    const uint8_t *seg = doc, *end = doc + len;
     if (eng.added.empty()) { encode_segment(eng, seg, end, tc, out); return; }
     const uint8_t* scan = seg;
     while (scan < end) {
-        if (eng.num_distinct_first == 1) {
-            const void* hit = std::memchr(scan, eng.distinct_first_bytes[0], static_cast<size_t>(end - scan));
-            if (!hit) break;
-            scan = static_cast<const uint8_t*>(hit);
-        } else if (eng.num_distinct_first == 2) {
-            scan = find_trigger2(scan, end, eng.distinct_first_bytes[0], eng.distinct_first_bytes[1]);
-            if (scan >= end) break;
-        } else {
-            while (scan < end && !eng.added_first[*scan]) ++scan;
-            if (scan >= end) break;
-        }
+        if (eng.num_distinct_first == 1) { const void* hit = std::memchr(scan, eng.distinct_first_bytes[0], static_cast<size_t>(end - scan)); if (!hit) break; scan = static_cast<const uint8_t*>(hit); }
+        else if (eng.num_distinct_first == 2) { scan = find_trigger2(scan, end, eng.distinct_first_bytes[0], eng.distinct_first_bytes[1]); if (scan >= end) break; }
+        else { while (scan < end && !eng.added_first[*scan]) ++scan; if (scan >= end) break; }
         bool matched = false;
         if (scan + 1 < end) {
             uint32_t pair2 = (static_cast<uint32_t>(scan[0]) << 8) | static_cast<uint32_t>(scan[1]);
@@ -1899,11 +1865,7 @@ inline void encode_document(const BpeEngine& eng, const uint8_t* doc, size_t len
                     const auto& at = eng.added[ai];
                     if (at.content.size() <= rem && std::memcmp(scan, at.content.data(), at.content.size()) == 0) {
                         if (scan > seg) encode_segment(eng, seg, scan, tc, out);
-                        *out++ = static_cast<int32_t>(at.id);
-                        scan += at.content.size();
-                        seg = scan;
-                        matched = true;
-                        break;
+                        *out++ = static_cast<int32_t>(at.id); scan += at.content.size(); seg = scan; matched = true; break;
                     }
                 }
             }
@@ -1923,31 +1885,25 @@ struct ChunkedEncodeCtx {
     const BpeEngine* eng = nullptr; const InputChunkDesc* chunks = nullptr;
     const std::vector<WorkBlock>* blocks = nullptr; std::vector<SlabArena>* arenas = nullptr;
     OutputListChunkDesc* out_chunks = nullptr; int32_t* off_pool = nullptr;
-    const std::vector<int64_t>* off_bases = nullptr; std::vector<std::vector<int64_t>>* nfc_per_thread = nullptr;
-    int32_t eos_id = -1, add_eos = 0, cap = -1; std::atomic<size_t> next_blk{0};
+    const std::vector<int64_t>* off_bases = nullptr; std::vector<std::vector<uint8_t>>* nfc_per_thread = nullptr;
+    int32_t eos_id = -1, add_eos = 0, cap = -1; std::atomic<size_t> next_blk{0}; std::atomic<int> bad_utf8{0};
 };
 void encode_chunked_worker(int tid, int, void* vctx) {
     auto* ctx = static_cast<ChunkedEncodeCtx*>(vctx);
-    const BpeEngine& eng = *ctx->eng;
-    const size_t nb = ctx->blocks->size();
-    SlabArena& arena = (*ctx->arenas)[tid];
-    auto& nfc_list = (*ctx->nfc_per_thread)[tid];
+    const BpeEngine& eng = *ctx->eng; const size_t nb = ctx->blocks->size();
+    SlabArena& arena = (*ctx->arenas)[tid]; auto& nfc_buf = (*ctx->nfc_per_thread)[tid];
     ThreadCaches tc;
     while (true) {
         size_t bi = ctx->next_blk.fetch_add(1, std::memory_order_relaxed);
-        if (bi >= nb) break;
-        const WorkBlock& wb = (*ctx->blocks)[bi];
-        const InputChunkDesc& ch = ctx->chunks[wb.chunk_idx];
+        if (bi >= nb || ctx->bad_utf8.load(std::memory_order_relaxed)) break;
+        const WorkBlock& wb = (*ctx->blocks)[bi]; const InputChunkDesc& ch = ctx->chunks[wb.chunk_idx];
         int32_t* offs = ctx->off_pool + (*ctx->off_bases)[bi];
-        // Compute exact upper bound of tokens for this block (<= total UTF-8 bytes + num_rows for EOS)
-        int64_t r0 = wb.row_start + ch.array_offset;
-        int64_t r1 = wb.row_end + ch.array_offset;
+        int64_t r0 = wb.row_start + ch.array_offset, r1 = wb.row_end + ch.array_offset;
         int64_t blk_bytes = ch.is_large
             ? (static_cast<const int64_t*>(ch.offsets_ptr)[r1] - static_cast<const int64_t*>(ch.offsets_ptr)[r0])
             : static_cast<int64_t>(static_cast<const int32_t*>(ch.offsets_ptr)[r1] - static_cast<const int32_t*>(ch.offsets_ptr)[r0]);
         size_t max_toks = static_cast<size_t>(std::max<int64_t>(0, blk_bytes) + (wb.row_end - wb.row_start) + 16);
-        int32_t* blk_start = arena.ensure_space(max_toks);
-        int32_t* out = blk_start;
+        int32_t* blk_start = arena.ensure_space(max_toks); int32_t* out = blk_start;
         int64_t kept = 0;
         for (int64_t r = wb.row_start; r < wb.row_end; ++r) {
             int64_t ar = r + ch.array_offset;
@@ -1956,30 +1912,20 @@ void encode_chunked_worker(int tid, int, void* vctx) {
             if (ch.is_large) { const auto* op = static_cast<const int64_t*>(ch.offsets_ptr); o0 = op[ar]; o1 = op[ar + 1]; }
             else { const auto* op = static_cast<const int32_t*>(ch.offsets_ptr); o0 = op[ar]; o1 = op[ar + 1]; }
             if (o1 <= o0) continue;
-            const uint8_t* ptr = ch.data_ptr + o0;
-            size_t slen = static_cast<size_t>(o1 - o0);
+            const uint8_t* ptr = ch.data_ptr + o0; size_t slen = static_cast<size_t>(o1 - o0);
             int32_t* row_start = out;
             if (eng.needs_nfc && eng.num_distinct_first == 1 && ascii_and_no_byte(ptr, ptr + slen, eng.distinct_first_bytes[0])) {
                 encode_segment(eng, ptr, ptr + slen, tc, out);
             } else {
-                if (eng.needs_nfc) nfc_windows(ptr, ptr + slen, wb.global_row_base + (r - wb.row_start), nfc_list);
+                if (eng.needs_nfc && !nfc_pack_windows(ptr, ptr + slen, nfc_buf)) { ctx->bad_utf8.store(1, std::memory_order_relaxed); return; }
                 encode_document(eng, ptr, slen, tc, out);
             }
             int64_t ntok = out - row_start;
-            if (ctx->cap >= 0 && ntok > ctx->cap) {
-                out = row_start + ctx->cap;
-                ntok = ctx->cap;
-            }
-            if (ctx->add_eos) {
-                *out++ = ctx->eos_id;
-                ++ntok;
-            } else if (ntok == 0) {
-                continue;
-            }
+            if (ctx->cap >= 0 && ntok > ctx->cap) { out = row_start + ctx->cap; ntok = ctx->cap; }
+            if (ctx->add_eos) { *out++ = ctx->eos_id; ++ntok; } else if (ntok == 0) continue;
             offs[kept++] = static_cast<int32_t>(row_start - blk_start);
         }
-        int64_t cur_tok = out - blk_start;
-        offs[kept] = static_cast<int32_t>(cur_tok);
+        int64_t cur_tok = out - blk_start; offs[kept] = static_cast<int32_t>(cur_tok);
         arena.commit(static_cast<size_t>(cur_tok));
         ctx->out_chunks[bi] = {offs, (cur_tok > 0) ? blk_start : nullptr, kept, cur_tok};
     }
@@ -1992,6 +1938,7 @@ int hastega_init_unicode_table(const uint16_t* s1, const uint8_t* s2, int32_t nu
     std::memcpy(g_uni_s1, s1, sizeof(g_uni_s1));
     std::memcpy(g_uni_s2, s2, static_cast<size_t>(num_pages) * 128);
     g_uni_ready = true;
+    g_hpool.prewarm();
     return 0;
 }
 void hastega_bpe_free(void* handle) { delete static_cast<BpeEngine*>(handle); }
@@ -2252,17 +2199,22 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
             total_a += vctx.sl[t].arena.size(); total_v += vctx.sl[t].ents.size();
             if (vctx.sl[t].max_id > max_id) max_id = vctx.sl[t].max_id;
         }
-        size_t vcap = 1024;
-        while (vcap < total_v * 2 + 16) vcap <<= 1;
-        eng->vocab_arena.resize(total_a);
-        eng->vocab_slots.assign(vcap, {0, 0, 0, UINT32_MAX});
+        size_t vcap = 1024; while (vcap < total_v * 2 + 16) vcap <<= 1;
+        eng->vocab_arena = static_cast<uint8_t*>(std::malloc(std::max<size_t>(1, total_a)));
+        eng->vocab_slots = static_cast<VocabSlot*>(std::malloc(vcap * sizeof(VocabSlot)));
         eng->vocab_mask = vcap - 1;
+        struct VInitCtx { VocabSlot* slots; size_t cap; }; VInitCtx vic{eng->vocab_slots, vcap};
+        run_parallel(avnt, [](int tid, int nth, void* vc) {
+            auto* ic = static_cast<VInitCtx*>(vc);
+            size_t s = (ic->cap * tid) / nth, e = (ic->cap * (tid + 1)) / nth;
+            for (size_t i = s; i < e; ++i) { ic->slots[i].id = UINT32_MAX; ic->slots[i].vstate = 0; }
+        }, &vic);
         run_parallel(avnt, [](int tid, int, void* vc) {
             auto* c = static_cast<VParseCtx*>(vc);
             const auto& s = c->sl[tid];
             const uint32_t ab = c->abases[tid];
-            if (!s.arena.empty()) std::memcpy(c->eng->vocab_arena.data() + ab, s.arena.data(), s.arena.size());
-            auto* slots = c->eng->vocab_slots.data();
+            if (!s.arena.empty()) std::memcpy(c->eng->vocab_arena + ab, s.arena.data(), s.arena.size());
+            auto* slots = c->eng->vocab_slots;
             const uint64_t mask = c->eng->vocab_mask;
             for (const auto& e : s.ents) {
                 uint64_t idx = e.hash & mask;
@@ -2370,8 +2322,7 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
         for (int a = 'a'; a <= 'z'; ++a)
             if (pair_span_joined(*eng, static_cast<uint8_t>(a), ',') || pair_span_joined(*eng, static_cast<uint8_t>(a), '.')) eng->plain_cd_ok = false;
     }
-    eng->sm_cache = static_cast<SharedSmallSet*>(alloc_huge(sizeof(SharedSmallSet) * SM_SETS, &eng->sm_mmap));
-    if (eng->sm_cache && !eng->sm_mmap) std::memset(static_cast<void*>(eng->sm_cache), 0, sizeof(SharedSmallSet) * SM_SETS);
+    eng->sm_cache = static_cast<SharedSmallSet*>(alloc_huge(sizeof(SharedSmallSet) * SM_SETS, &eng->sm_mmap, &eng->sm_bytes, true));
     if (eng->sm_cache) {
         for (int b = 0; b < 256; ++b) {
             uint32_t tid = static_cast<uint32_t>(eng->single_byte_id[b]);
@@ -2383,8 +2334,7 @@ void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads
             }
         }
     }
-    eng->m16_cache = static_cast<SharedMed16Set*>(alloc_huge(sizeof(SharedMed16Set) * M16_SETS, &eng->m16_mmap));
-    if (eng->m16_cache && !eng->m16_mmap) std::memset(static_cast<void*>(eng->m16_cache), 0, sizeof(SharedMed16Set) * M16_SETS);
+    eng->m16_cache = static_cast<SharedMed16Set*>(alloc_huge(sizeof(SharedMed16Set) * M16_SETS, &eng->m16_mmap, &eng->m16_bytes, true));
     return eng;
 }
 struct BpeChunkedResult {
@@ -2427,34 +2377,32 @@ int hastega_bpe_encode_arrow_chunked(
     std::vector<SlabArena> arenas(static_cast<size_t>(nt));
     size_t est_per_thread = std::max<size_t>(1 << 20, static_cast<size_t>((global_r * 1500LL) / nt));
     for (auto& a : arenas) a.default_cap = est_per_thread;
-    std::vector<std::vector<int64_t>> nfc_per_thread(static_cast<size_t>(nt));
+    std::vector<std::vector<uint8_t>> nfc_per_thread(static_cast<size_t>(nt));
     ChunkedEncodeCtx ctx{};
     ctx.eng = eng; ctx.chunks = chunks; ctx.blocks = &blocks; ctx.arenas = &arenas;
     ctx.out_chunks = out_chunks; ctx.off_pool = off_pool; ctx.off_bases = &off_bases;
     ctx.nfc_per_thread = &nfc_per_thread; ctx.eos_id = eos_id; ctx.add_eos = add_eos; ctx.cap = cap;
     run_parallel(nt, encode_chunked_worker, &ctx);
-    int64_t tot_rows = 0, tot_toks = 0, tot_nfc = 0;
-    for (size_t i = 0; i < blocks.size(); ++i) {
-        tot_rows += out_chunks[i].num_rows;
-        tot_toks += out_chunks[i].num_tokens;
+    if (ctx.bad_utf8.load() != 0) {
+        for (int t = 0; t < nt; ++t) for (const auto& s : arenas[t].slabs) { if (s.is_mmap) ::munmap(s.ptr, s.alloc_bytes); else std::free(s.ptr); }
+        std::free(off_pool); std::free(out_chunks); res->status = -9; return -9;
     }
+    int64_t tot_rows = 0, tot_toks = 0, tot_nfc = 0;
+    for (size_t i = 0; i < blocks.size(); ++i) { tot_rows += out_chunks[i].num_rows; tot_toks += out_chunks[i].num_tokens; }
     size_t tot_slabs = 0;
-    for (int t = 0; t < nt; ++t) { tot_slabs += arenas[t].slabs.size(); tot_nfc += static_cast<int64_t>(nfc_per_thread[t].size() / 3); }
+    for (int t = 0; t < nt; ++t) { tot_slabs += arenas[t].slabs.size(); tot_nfc += static_cast<int64_t>(nfc_per_thread[t].size()); }
     auto* slabs_out = static_cast<SlabDesc*>(std::malloc(std::max<size_t>(1, tot_slabs) * sizeof(SlabDesc)));
     size_t si = 0;
-    for (int t = 0; t < nt; ++t) {
-        for (const auto& s : arenas[t].slabs) {
-            slabs_out[si++] = {s.ptr, static_cast<uint64_t>(s.cap * sizeof(int32_t)), s.is_mmap, 0};
-        }
-    }
-    int64_t* nfc_ptr = nullptr;
+    for (int t = 0; t < nt; ++t) for (const auto& s : arenas[t].slabs) slabs_out[si++] = {s.ptr, static_cast<uint64_t>(s.alloc_bytes), s.is_mmap, 0};
+    void* nfc_ptr = nullptr;
     if (tot_nfc > 0) {
-        nfc_ptr = static_cast<int64_t*>(std::malloc(static_cast<size_t>(tot_nfc) * 3 * sizeof(int64_t)));
-        int64_t k = 0;
-        for (int t = 0; t < nt; ++t) for (int64_t r : nfc_per_thread[t]) nfc_ptr[k++] = r;
+        auto* nb = static_cast<uint8_t*>(std::malloc(static_cast<size_t>(tot_nfc)));
+        size_t k = 0;
+        for (int t = 0; t < nt; ++t) if (!nfc_per_thread[t].empty()) { std::memcpy(nb + k, nfc_per_thread[t].data(), nfc_per_thread[t].size()); k += nfc_per_thread[t].size(); }
+        nfc_ptr = nb;
     }
     res->chunks = out_chunks; res->slabs = slabs_out; res->off_pool = off_pool;
-    res->nfc_rows_ptr = nfc_ptr; res->num_chunks = static_cast<int32_t>(blocks.size());
+    res->nfc_rows_ptr = static_cast<int64_t*>(nfc_ptr); res->num_chunks = static_cast<int32_t>(blocks.size());
     res->num_slabs = static_cast<int32_t>(tot_slabs);
     res->total_rows = tot_rows; res->total_tokens = tot_toks; res->nfc_count = tot_nfc;
     res->status = 0;

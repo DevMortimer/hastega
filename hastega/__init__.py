@@ -146,6 +146,8 @@ def encode(
         tokenizer._handle, descs, len(chunks), -1 if eos_id is None else eos_id, int(eos_id is not None),
         -1 if max_length is None else max_length, n.thread_count(threads), ctypes.byref(res),
     )
+    if rc == -9:
+        raise UnsupportedError("the tokenizer normalizes to NFC and the input is not valid UTF-8")
     if rc != 0:
         raise RuntimeError(f"native encode failed with status {rc}")
     owner = n.BufOwner(
@@ -153,19 +155,14 @@ def encode(
         [res.off_pool or 0, ctypes.cast(res.chunks, ctypes.c_void_p).value or 0, ctypes.cast(res.slabs, ctypes.c_void_p).value or 0, res.nfc_rows_ptr or 0],
         [(res.slabs[s].ptr, res.slabs[s].bytes, res.slabs[s].is_mmap) for s in range(res.num_slabs)],
     )
-    if res.nfc_count > 0:
-        # Each window is (row, from, to) in bytes around a character NFC could change; only those spans need the exact check.
-        windows = np.ctypeslib.as_array(ctypes.cast(res.nfc_rows_ptr, ctypes.POINTER(ctypes.c_int64)), shape=(res.nfc_count, 3))
-        row, raw = -1, b""
-        for r, a, b in windows.tolist():
-            if r != row:
-                row, raw = r, texts[r].as_buffer().to_pybytes()
-            try:
-                nfc = unicodedata.is_normalized("NFC", raw[a:b].decode("utf-8"))
-            except UnicodeDecodeError as exc:
-                raise UnsupportedError("the tokenizer normalizes to NFC and the input is not valid UTF-8") from exc
-            if not nfc:
-                raise UnsupportedError("the tokenizer normalizes to NFC and the input is not NFC")
+    if res.nfc_count > 0 and res.nfc_rows_ptr:
+        raw_nfc = ctypes.string_at(res.nfc_rows_ptr, int(res.nfc_count))
+        try:
+            nfc = unicodedata.is_normalized("NFC", raw_nfc.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise UnsupportedError("the tokenizer normalizes to NFC and the input is not valid UTF-8") from exc
+        if not nfc:
+            raise UnsupportedError("the tokenizer normalizes to NFC and the input is not NFC")
     out = []
     for k in range(res.num_chunks):
         ch = res.chunks[k]
