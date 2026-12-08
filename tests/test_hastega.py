@@ -230,3 +230,71 @@ def test_bundled_x86_library_needs_avx2(tmp_path, monkeypatch):
     assert _native.bundled_library() is None
     monkeypatch.setattr(_native, "_cpu_has_avx2", lambda: True)
     assert _native.bundled_library() is not None
+
+
+def test_thread_count_clamps_to_cgroup_v2_cpu_max(tmp_path, monkeypatch):
+    monkeypatch.delenv("HASTEGA_THREADS", raising=False)
+    monkeypatch.setattr(_native, "_CGROUP_ROOT", tmp_path)
+    monkeypatch.setattr(_native, "_PROC_SELF_CGROUP", tmp_path / "missing_cgroup")
+    monkeypatch.setattr(_native.os, "sched_getaffinity", lambda _pid: set(range(64)), raising=False)
+    (tmp_path / "cpu.max").write_text("1600000 100000\n", encoding="utf-8")
+    assert _native.cgroup_cpu_limit() == 16
+    assert _native.thread_count(None) == 16
+    assert _native.thread_count(64) == 16
+    assert _native.thread_count(8) == 8
+    (tmp_path / "cpu.max").write_text("1650000 100000\n", encoding="utf-8")
+    assert _native.thread_count(None) == 16
+    (tmp_path / "cpu.max").write_text("50000 100000\n", encoding="utf-8")
+    assert _native.thread_count(None) == 1
+    (tmp_path / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    assert _native.thread_count(None) == 64
+
+
+def test_thread_count_walks_nested_cgroup_v2_hierarchy(tmp_path, monkeypatch):
+    monkeypatch.delenv("HASTEGA_THREADS", raising=False)
+    monkeypatch.setattr(_native, "_CGROUP_ROOT", tmp_path)
+    monkeypatch.setattr(_native.os, "sched_getaffinity", lambda _pid: set(range(64)), raising=False)
+    parent = tmp_path / "kubepods"
+    leaf = parent / "burstable" / "pod1"
+    leaf.mkdir(parents=True)
+    proc_cg = tmp_path / "proc_cgroup"
+    proc_cg.write_text("0::/kubepods/burstable/pod1\n", encoding="utf-8")
+    monkeypatch.setattr(_native, "_PROC_SELF_CGROUP", proc_cg)
+    (parent / "cpu.max").write_text("1600000 100000\n", encoding="utf-8")
+    (leaf / "cpu.max").write_text("max 100000\n", encoding="utf-8")
+    assert _native.thread_count(None) == 16
+    (leaf / "cpu.max").write_text("600000 100000\n", encoding="utf-8")
+    assert _native.thread_count(None) == 6
+
+
+def test_thread_count_clamps_to_cgroup_v1_cfs_quota(tmp_path, monkeypatch):
+    monkeypatch.delenv("HASTEGA_THREADS", raising=False)
+    monkeypatch.setattr(_native, "_CGROUP_ROOT", tmp_path)
+    monkeypatch.setattr(_native, "_PROC_SELF_CGROUP", tmp_path / "missing_cgroup")
+    monkeypatch.setattr(_native.os, "sched_getaffinity", lambda _pid: set(range(64)), raising=False)
+    v1 = tmp_path / "cpu"
+    v1.mkdir()
+    (v1 / "cpu.cfs_quota_us").write_text("1600000\n", encoding="utf-8")
+    (v1 / "cpu.cfs_period_us").write_text("100000\n", encoding="utf-8")
+    assert _native.cgroup_cpu_limit() == 16
+    assert _native.thread_count(None) == 16
+    (v1 / "cpu.cfs_quota_us").write_text("-1\n", encoding="utf-8")
+    assert _native.cgroup_cpu_limit() is None
+    assert _native.thread_count(None) == 64
+
+
+def test_thread_count_honors_hastega_threads_env_override(tmp_path, monkeypatch):
+    monkeypatch.setattr(_native, "_CGROUP_ROOT", tmp_path)
+    monkeypatch.setattr(_native, "_PROC_SELF_CGROUP", tmp_path / "missing_cgroup")
+    monkeypatch.setattr(_native.os, "sched_getaffinity", lambda _pid: set(range(64)), raising=False)
+    (tmp_path / "cpu.max").write_text("1600000 100000\n", encoding="utf-8")
+    monkeypatch.setenv("HASTEGA_THREADS", "8")
+    assert _native.thread_count(None) == 8
+    assert _native.thread_count(6) == 6
+    assert _native.thread_count(16) == 8
+    monkeypatch.setenv("HASTEGA_THREADS", "24")
+    assert _native.thread_count(None) == 24
+    monkeypatch.setenv("HASTEGA_THREADS", "not-a-number")
+    assert _native.thread_count(None) == 16
+    monkeypatch.setenv("HASTEGA_THREADS", "0")
+    assert _native.thread_count(None) == 16

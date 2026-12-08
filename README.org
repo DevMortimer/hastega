@@ -53,6 +53,19 @@ hastega only runs what it can reproduce exactly, and raises =hastega.Unsupported
 
 * Benchmarks
 
+Hastega v12 adds Linux cgroup v2 (=cpu.max=, walking the =/proc/self/cgroup= hierarchy) and cgroup v1 (=cpu.cfs_quota_us= / =cpu.cfs_period_us=) CPU quota clamping plus =HASTEGA_THREADS= override in both Python and C++17, preventing container thread oversubscription when =sched_getaffinity(0)= exposes all host cores inside a CPU-limited container (for example 64 threads inside a 16-CPU pod), alongside reusable =HugePool= encode and pack output slabs (16 MiB minimum, 1.5 GiB cap).
+
+Controlled paired Linux cgroup v2 CFS-quota A/B benchmark (100,000 FineWeb-Edu rows, 482.4 MB text, Qwen3-4B, 6 interleaved AB/BA pairs per regime on 12-core Zen 3 Linux, identical =enc_sha256= across every run):
+
+| CFS quota (=cpu.max=) | v11 threads | v12 threads | v11 wall (ms) | v12 wall (ms) | v12 speedup | Involuntary csw (v11 -> v12) | AB/BA wins |
+|-----------------------+-------------+-------------+---------------+---------------+-------------+------------------------------+------------|
+| 6 CPUs (=600000 100000=) | 64 (Modal host) | 6 (auto) | 467.91 | 347.32 | 1.3472x (+34.7%) | 1,416 -> 23 | 6/6 |
+| 6 CPUs (=600000 100000=) | 24 (4x ratio) | 6 (auto) | 467.11 | 345.84 | 1.3507x (+35.1%) | 999 -> 20 | 6/6 |
+| 6 CPUs (=600000 100000=) | 12 (2x affinity) | 6 (auto) | 422.08 | 342.57 | 1.2321x (+23.2%) | 173 -> 21 | 6/6 |
+| 3 CPUs (=300000 100000=) | 12 (4x natural) | 3 (auto) | 893.88 | 634.84 | 1.4080x (+40.8%) | 396 -> 20 | 6/6 |
+
+On bare-metal 12-core Zen 3 Linux across all 7 tokenizer families (6 interleaved AB/BA pairs per family, 0 mismatches vs Hugging Face =tokenizers= across 519 rows per family, exact =enc_sha256= and =pack_sha256= parity with v11, exact PyArrow Parquet parity), Hastega v12 improves median wall time on all 7/7 families (+1.0% to +5.0% vs v11, 32/42 interleaved wins, 2.4x to 3.1x lower kernel sys time, 6x to 9.5x fewer minor page faults). Full CFS-quota A/B, 12-core 7-family, and GLIBC 2.34 ABI receipt: =benchmarks/hastega_v12_cgroup_ab_receipt.json=.
+
 Official Modal Wave 6 16-CPU 3-repeat reference run (100,000 FineWeb-Edu rows, about 100M tokens, 16 pinned vCPUs, three interleaved repeats per side after warm-up with exact output digest checks): Hastega v11 on Qwen3-4B reaches *132.94x* (*365.0M tok/s*) over stock =datasets= plus =tokenizers= (up from 132.08x on v10 and 99.3x on the initial v3 engine below), with all seven tokenizers running between 79.04x and 132.94x on 16 pinned vCPUs.
 
 Hastega v11 (single 2,411-line C++17 file, -52 lines vs v10, with a prewarmed 512 MiB transparent-huge-page Parquet decode pool, persistent thread pool, and packed NFC window check) on 12 pinned AMD Ryzen 5 5600G threads across all 7 tokenizer families (100,000 FineWeb-Edu rows, 482.4 MB text, 37/42 interleaved AB/BA wins vs v10, 0 mismatches vs Hugging Face =tokenizers=, exact match with PyArrow and v10):

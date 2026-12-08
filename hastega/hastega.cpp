@@ -13,6 +13,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
+#ifdef __linux__
+#include <sched.h>
+#endif
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
@@ -24,6 +27,67 @@ inline uint16_t rd_le16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); r
 inline uint32_t rd_le32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); return v; }
 inline uint64_t rd_le64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 inline void wr_le64(uint8_t* p, uint64_t v) { std::memcpy(p, &v, 8); }
+int64_t parse_pos_i64(const char* s, const char** endp = nullptr) {
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s < '0' || *s > '9') { if (endp) *endp = s; return -1; }
+    int64_t v = 0;
+    while (*s >= '0' && *s <= '9') { if (v < (INT64_MAX - 9) / 10) v = v * 10 + (*s - '0'); ++s; }
+    if (endp) *endp = s;
+    return v;
+}
+#ifdef __linux__
+bool read_sys_file(const char* p, char* b, size_t cap) {
+    int fd = ::open(p, O_RDONLY); if (fd < 0) return false;
+    ssize_t n = ::read(fd, b, cap - 1); ::close(fd);
+    if (n <= 0) return false; b[n] = '\0'; return true;
+}
+void chk_cg_v2(const std::string& d, int& best) {
+    char b[128]; if (!read_sys_file((d + "/cpu.max").c_str(), b, sizeof(b))) return;
+    const char* e = nullptr; int64_t q = parse_pos_i64(b, &e), p = parse_pos_i64(e);
+    if (q > 0 && p > 0) { int l = static_cast<int>(std::max<int64_t>(1, q / p)); if (best <= 0 || l < best) best = l; }
+}
+void chk_cg_v1(const std::string& d, int& best) {
+    char qb[64], pb[64];
+    if (!read_sys_file((d + "/cpu.cfs_quota_us").c_str(), qb, sizeof(qb)) || !read_sys_file((d + "/cpu.cfs_period_us").c_str(), pb, sizeof(pb))) return;
+    int64_t q = parse_pos_i64(qb), p = parse_pos_i64(pb);
+    if (q > 0 && p > 0) { int l = static_cast<int>(std::max<int64_t>(1, q / p)); if (best <= 0 || l < best) best = l; }
+}
+int cgroup_cpu_quota() {
+    int best = 0; chk_cg_v2("/sys/fs/cgroup", best); chk_cg_v1("/sys/fs/cgroup/cpu", best); chk_cg_v1("/sys/fs/cgroup/cpu,cpuacct", best);
+    char cg[4096]; if (!read_sys_file("/proc/self/cgroup", cg, sizeof(cg))) return best;
+    for (const char* cur = cg; *cur;) {
+        const char* nl = std::strchr(cur, '\n'); std::string ln = nl ? std::string(cur, static_cast<size_t>(nl - cur)) : std::string(cur);
+        cur = nl ? (nl + 1) : (cur + ln.size());
+        size_t c1 = ln.find(':'), c2 = (c1 != std::string::npos) ? ln.find(':', c1 + 1) : std::string::npos;
+        if (c2 == std::string::npos) continue;
+        std::string ctrl = ln.substr(c1 + 1, c2 - c1 - 1), rel = ln.substr(c2 + 1);
+        if (!rel.empty() && rel[0] != '/') rel.insert(rel.begin(), '/');
+        if (ctrl.empty()) {
+            for (std::string d = "/sys/fs/cgroup" + (rel == "/" ? "" : rel); d.size() > 14; d.resize(d.rfind('/'))) chk_cg_v2(d, best);
+        } else if (ctrl == "cpu" || ctrl.find(",cpu,") != std::string::npos || ctrl.rfind("cpu,", 0) == 0 || (ctrl.size() > 4 && ctrl.compare(ctrl.size() - 4, 4, ",cpu") == 0)) {
+            for (const char* b : {"/sys/fs/cgroup/cpu", "/sys/fs/cgroup/cpu,cpuacct"})
+                for (std::string d = std::string(b) + (rel == "/" ? "" : rel); d.size() > std::strlen(b); d.resize(d.rfind('/'))) chk_cg_v1(d, best);
+        }
+    }
+    return best;
+}
+#endif
+int effective_threads(int32_t req) {
+    if (const char* ev = std::getenv("HASTEGA_THREADS"); ev && *ev) {
+        const char* ep = nullptr; int64_t v = parse_pos_i64(ev, &ep);
+        while (*ep == ' ' || *ep == '\t') ++ep;
+        if (v > 0 && *ep == '\0') { int cap = static_cast<int>(std::min<int64_t>(v, 256)); return (req > 0) ? std::max(1, std::min<int>(req, cap)) : cap; }
+    }
+    int av = 0;
+#ifdef __linux__
+    cpu_set_t set; CPU_ZERO(&set); if (::sched_getaffinity(0, sizeof(set), &set) == 0) av = CPU_COUNT(&set);
+#endif
+    if (av <= 0) { long n = ::sysconf(_SC_NPROCESSORS_ONLN); av = (n > 0) ? static_cast<int>(n) : 1; }
+#ifdef __linux__
+    if (int q = cgroup_cpu_quota(); q > 0) av = std::min(av, q);
+#endif
+    return std::max(1, std::min(req > 0 ? static_cast<int>(req) : 64, std::max(1, av)));
+}
 struct ParallelRange {
     void (*fn)(int tid, int nthreads, void* ctx); void* ctx;
     int tid; int nthreads;
@@ -42,7 +106,7 @@ void run_parallel(int nthreads, void (*fn)(int tid, int nthreads, void* ctx), vo
     for (int i = 1; i < nthreads; ++i) pthread_join(threads[i - 1], nullptr);
 }
 struct HugePool {
-    static constexpr size_t kMinKeep = 256ULL << 20, kMaxBytes = 1024ULL << 20, kMaxEnt = 2;
+    static constexpr size_t kMinKeep = 16ULL << 20, kMaxBytes = 1536ULL << 20, kMaxEnt = 64;
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     struct Ent { void* p; size_t cap; };
     std::vector<Ent> freelist; size_t total = 0; bool warmed = false;
@@ -64,11 +128,11 @@ struct HugePool {
     }
     void prewarm() {
         pthread_mutex_lock(&mu); if (warmed) { pthread_mutex_unlock(&mu); return; } warmed = true; pthread_mutex_unlock(&mu);
-        long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGESIZE), ncpu = ::sysconf(_SC_NPROCESSORS_ONLN);
+        long pages = ::sysconf(_SC_PHYS_PAGES), psz = ::sysconf(_SC_PAGESIZE);
         if (pages <= 0 || psz <= 0) return;
         uint64_t ram = static_cast<uint64_t>(pages) * static_cast<uint64_t>(psz);
         if (ram < (4ULL << 30)) return;
-        const int nt = std::max(1, std::min<int>(12, ncpu > 0 ? static_cast<int>(ncpu) : 4));
+        const int nt = effective_threads(12);
         auto warm_one = [&](size_t cap) {
             void* p = ::mmap(nullptr, cap, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             if (p == MAP_FAILED) return;
@@ -597,7 +661,7 @@ int hastega_parquet_decode_string_chunks(
     ctx.data_pool = data_pool; ctx.off_pool = off_pool;
     ctx.page_data_cap = &page_cap; ctx.page_data_base = &page_dbase; ctx.page_off_base = &page_obase;
     ctx.chunks = chunks; ctx.codec = codec; ctx.max_def = max_def_level; ctx.page_null_bitmaps.resize(np);
-    int nt = std::max(1, std::min(num_threads, static_cast<int>(np))); run_parallel(nt, parquet_chunked_worker, &ctx);
+    int nt = std::max(1, std::min(effective_threads(num_threads), static_cast<int>(np))); run_parallel(nt, parquet_chunked_worker, &ctx);
     ::munmap(mapped, map_len);
     if (ctx.err.load() != 0) {
         hastega_free_huge(data_pool, pool_cap, is_mmap); std::free(off_pool); std::free(chunks);
@@ -764,7 +828,7 @@ int hastega_bfd_pack_arrow_chunked(
     ctx.chunks = chunks; ctx.num_chunks = num_chunks; ctx.chunk_row_ends = &chunk_ends;
     ctx.num_rows = num_rows; ctx.seq_length = seq_length; ctx.split_overflow = split_overflow;
     ctx.batch_rows = batch_rows; ctx.num_batches = num_batches; ctx.batches = &batches;
-    int nt = std::max(1, std::min<int>(num_threads, static_cast<int>(num_batches)));
+    int nt = std::max(1, std::min<int>(effective_threads(num_threads), static_cast<int>(num_batches)));
     run_parallel(nt, bfd_pack_pass1_worker, &ctx);
     std::vector<int64_t> bin_bases(static_cast<size_t>(num_batches)), tok_bases(static_cast<size_t>(num_batches)), doc_bases(static_cast<size_t>(num_batches));
     int64_t total_bins = 0, total_toks = 0, total_docs = 0;
@@ -776,7 +840,7 @@ int hastega_bfd_pack_arrow_chunked(
     uint64_t vals_bytes = std::max<uint64_t>(4096, static_cast<uint64_t>(total_toks) * sizeof(int32_t));
     int vals_mmap = 0; size_t vals_cap = 0;
     void* ids_offs = std::malloc(static_cast<size_t>(total_bins + 1) * (out_large ? sizeof(int64_t) : sizeof(int32_t)));
-    int32_t* ids_vals = static_cast<int32_t*>(alloc_huge_raw(static_cast<size_t>(vals_bytes), &vals_mmap, &vals_cap));
+    int32_t* ids_vals = static_cast<int32_t*>(alloc_huge(static_cast<size_t>(vals_bytes), &vals_mmap, &vals_cap));
     int32_t* sl_offs = static_cast<int32_t*>(std::malloc(static_cast<size_t>(total_bins + 1) * sizeof(int32_t)));
     int32_t* sl_vals = static_cast<int32_t*>(std::malloc(std::max<size_t>(4, static_cast<size_t>(total_docs) * sizeof(int32_t))));
     if (!ids_offs || !ids_vals || !sl_offs || !sl_vals) {
@@ -1398,7 +1462,7 @@ struct SlabArena {
     int32_t* ensure_space(size_t need) {
         if (slabs.empty() || slabs.back().used + need > slabs.back().cap) {
             size_t cap = std::max(default_cap, need + (1 << 20)), ab = 0; int is_mm = 0;
-            auto* p = static_cast<int32_t*>(alloc_huge_raw(cap * sizeof(int32_t), &is_mm, &ab));
+            auto* p = static_cast<int32_t*>(alloc_huge(cap * sizeof(int32_t), &is_mm, &ab));
             slabs.push_back({p, ab / sizeof(int32_t), 0, ab, is_mm});
         }
         return slabs.back().ptr + slabs.back().used;
@@ -1963,6 +2027,7 @@ static const char* kRegexO200k =
 // Auto-validating parallel tokenizer.json loader (zero Python json.loads!).
 // Returns opaque BpeEngine* or nullptr if unsupported schema/regex/normalizer.
 void* hastega_bpe_load_auto(const char* tokenizer_json_path, int32_t num_threads) {
+    num_threads = effective_threads(num_threads);
     init_static_tables();
     if (!g_uni_ready) return nullptr;
     int fd = ::open(tokenizer_json_path, O_RDONLY);
@@ -2358,7 +2423,8 @@ int hastega_bpe_encode_arrow_chunked(
     constexpr int64_t BLOCK_ROWS = 512, TAIL_BLOCK_ROWS = 32;
     int64_t total_rows_in = 0;
     for (int32_t ci = 0; ci < num_chunks; ++ci) total_rows_in += chunks[ci].num_rows;
-    const int64_t tail_rows = static_cast<int64_t>(std::max(1, num_threads)) * BLOCK_ROWS;
+    num_threads = effective_threads(num_threads);
+    const int64_t tail_rows = static_cast<int64_t>(num_threads) * BLOCK_ROWS;
     for (int32_t ci = 0; ci < num_chunks; ++ci) {
         int64_t nr = chunks[ci].num_rows;
         for (int64_t s = 0, e; s < nr; s = e) {
